@@ -5,6 +5,10 @@
 ![Gitea Last Commit](https://img.shields.io/github/commits-since/KKeygen/idv-login/latest)
 ![GitHub Actions Workflow Status](https://img.shields.io/github/actions/workflow/status/KKeygen/idv-login/pack.yaml)
 
+## 本 Fork 的隐私改动
+
+本 Fork 已移除遥测与账号云同步，禁用运行时代码热更新，并移除本地登录回退页面；小米登录请求及 OAuth 回调改为 HTTPS。正常登录、版本信息和公告等业务网络请求仍会访问其对应服务。上游预编译 EXE 不包含这些改动，请从本仓库源码自行构建并校验文件哈希。
+
 
 项目仓库：[click](https://github.com/KKeygen/idv-login)
 教程：[语雀使用教程](https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3)

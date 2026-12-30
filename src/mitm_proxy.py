@@ -16,7 +16,7 @@ You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 
-# TODO: 当 hotfixmgr 支持创建新模块后，将以下功能拆分为独立文件：
+# TODO: 将以下功能拆分为独立文件：
 # - DNS 策略管理 (NRPT/Hosts) -> dns_policy.py
 # - 本地 DNS 服务器 -> local_dns_server.py
 # - DNS 回环防止机制 -> 保留在 mitm_proxy.py

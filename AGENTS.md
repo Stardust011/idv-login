@@ -73,7 +73,7 @@ python -m compileall src
 - `src/channelmgr.py` 定义渠道账号抽象；新增渠道时优先参考 `src/channelHandler/miChannelHandler.py` 的结构。
 - 渠道登录具体实现通常位于 `src/channelHandler/<channel>Login/`，对外适配器位于 `src/channelHandler/*ChannelHandler.py`。
 - 全局状态集中在 `src/app_state.py` 和 `src/envmgr.py`；改动时注意退出清理逻辑和持久化兼容性。
-- 云端资源、版本、热修复、验证数据相关逻辑分布在 `src/cloudRes.py`、`src/cloudSync.py`、`src/hotfixmgr.py`、`ext/verification.json` 和 `tools/generate_verification.py`。
+- 云端资源、版本与验证数据相关逻辑分布在 `src/cloudRes.py`、`ext/verification.json` 和 `tools/generate_verification.py`。
 
 ## 修改准则
 

@@ -41,7 +41,6 @@ def parse_command_line_args():
     arg_parser.add_argument('--download', type=str, default="", help='下载任务文件绝对路径')
     arg_parser.add_argument('--uri', type=str, default="", help='处理 idvlogin:// URI Scheme 调用')
     arg_parser.add_argument('--open-ui', action='store_true', help='启动后直接打开渠道服管理界面')
-    arg_parser.add_argument("--finish-hotfix", action="store_true", help=argparse.SUPPRESS)
     arg_parser.add_argument('--proxy-port', type=int, default=10717, help='mitmproxy 监听端口 (默认 10717)')
     arg_parser.add_argument('--debug', action='store_true', help='开发调试：使用 mitmweb 打开 Web 代理界面 (默认 http://127.0.0.1:8081/)')
     arg_parser.add_argument('--mock-version', default=None, help='源码调试时向前端模拟工具版本（默认 v6.3.3-beta，不影响更新策略）')
@@ -62,7 +61,7 @@ import string
 
 from envmgr import genv
 
-# Capture the launch form before hotfix handling can request a restart.
+# Capture the launch form before startup handling can request a restart.
 if getattr(sys, "frozen", False):
     genv.set("TOOL_COMMAND", [sys.executable])
 elif sys.platform == "darwin" and os.environ.get("IDV_LOGIN_ENTRY"):
@@ -70,7 +69,6 @@ elif sys.platform == "darwin" and os.environ.get("IDV_LOGIN_ENTRY"):
 else:
     genv.set("TOOL_COMMAND", [sys.executable, os.path.abspath(__file__)])
 
-import hotfixmgr
 import app_state
 from proxy_env import set_proxy as _set_proxy, unset_proxy as _unset_proxy
 
@@ -154,12 +152,6 @@ def handle_exit():
         _exit_handled = True
     
     # Assuming logger is initialized by the time this is called via atexit or signal
-    # hotfix: if user quits during countdown, persist skip permanently
-    try:
-        hotfixmgr.handle_exit_skip_if_active()
-    except Exception:
-        pass
-
     # mark clean exit unless already marked as crash
     try:
         if genv.get("last_run_state", "") != "crash":
@@ -1637,13 +1629,6 @@ def _check_and_handle_port_443():
 
 def handle_error_and_exit(e):
     """处理异常并退出程序"""
-    # hotfix: mark crash so next run can rollback pending hotfix
-    try:
-        genv.set("last_run_state", "crash", True)
-        genv.set("last_run_state_ts", int(time.time()), True)
-        genv.set("last_run_error", str(e), True)
-    except Exception:
-        pass
     if logger: # Check if logger was initialized
         from logutil import user_notice
         logger.error(f"发生未处理的异常: {_safe_exception_summary(type(e), e.__traceback__, e)}")
@@ -1709,52 +1694,11 @@ def main(cli_args=None):
 
     try:
         cloudBuildInfo()
-        from telemetry import configure as configure_debug_mode
-        # The persisted UI choice behaves like the existing --debug flag.
-        # An explicit --debug on a versioned build also opts in to telemetry.
-        configure_debug_mode(cli_args)
         CLI_ARGS.debug = cli_args.debug
-        from telemetry import start_telemetry, collect_proxy_state
-        if start_telemetry(cli_args.debug, genv.get('VERSION', '')):
-            logger.info('调试遥测已启动')
-        if cli_args.debug:
-            proxy_state = collect_proxy_state(cli_args.proxy_port)
-            logger.info('启动前代理状态: {}', proxy_state)
         genv.set("MOCK_VERSION", getattr(cli_args, "mock_version", None))
-        # hotfix gate: verify config cache can be written before importing most app modules.
-        # macOS PyInstaller hotfixes are loaded via an import hook, so it must be installed
-        # before initialize() pulls in channel/proxy/UI modules.
-        # 版本号为空视为开发环境，不应用任何热更新。
-        is_debug = not genv.get("VERSION", "")
-        can_run_hotfix = (not is_debug) and hotfixmgr.probe_cache_write_once()
-        if not can_run_hotfix:
-            if is_debug:
-                print("【热更新】开发环境（版本号为空），已跳过本次所有热更新逻辑。")
-            else:
-                print("【热更新】探测到配置缓存写入失败：已跳过本次所有热更新逻辑（避免无限重启）。")
-        else:
-            try:
-                hotfixmgr.pre_start_check_and_rollback_if_needed()
-            except Exception:
-                pass
-            try:
-                hotfixmgr.install_import_hook()
-            except Exception:
-                pass
+        print("【热更新】此 fork 已禁用运行时代码热更新。")
 
         initialize() # This sets up atexit(handle_exit) among other things
-
-
-        genv.set("last_run_state", "running", True)
-        genv.set("last_run_state_ts", int(time.time()), True)
-
-
-        # hotfix: apply if needed (may restart process)
-        if can_run_hotfix:
-            hotfixmgr.handle_if_needed(m_cloudres, finish_hotfix=cli_args.finish_hotfix)
-        # The argument follows the startup relaunch, then clears on normal entry.
-        if cli_args.finish_hotfix:
-            sys.argv[:] = [arg for arg in sys.argv if arg != "--finish-hotfix"]
 
         welcome()
         handle_update()

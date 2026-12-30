@@ -64,10 +64,6 @@ def _probe_proxy_mode(logger):
     # 已经询问过了
     if genv.get("proxy_mode_asked_0403", False):
         if genv.get("proxy_mode", "") in ("global", "process") and not genv.get("proxy_mode_compat_prompted_0420", False):
-            import hotfixmgr
-            if not hotfixmgr.probe_cache_write_once():
-                return
-
             # 检查 443 端口是否可用，不可用则跳过迁移（下次启动会重试）
             if not _is_compat_port_available():
                 logger.warning("443 端口被占用，暂不迁移到兼容模式")

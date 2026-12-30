@@ -30,7 +30,6 @@ from logutil import safe_exception
 import app_state
 import const
 from login_stack_mgr import LoginStackManager
-from cloudSync import CloudSyncManager
 from cloudRes import CloudRes
 from channelHandler.channelUtils import cmp_game_id, getShortGameId
 
@@ -45,23 +44,20 @@ class LocalRequestHandler:
     all persistent state lives in ``genv`` / managers.
     """
 
-    _cloud_sync_mgr = None
-    _cloud_sync_lock = threading.Lock()
+    _legacy_cloud_sync_settings_cleared = False
     _pending_imports = {}  # {task_id: {"status": "pending"|"done", "success": bool}}
     _reset_lock = threading.Lock()
     _reset_started = False
-    _hotfix_task_lock = threading.Lock()
-    _hotfix_task_id = ""
 
     def __init__(self, *, game_helper, logger):
         self.game_helper = game_helper
         self.logger = logger
         self.stack_mgr = LoginStackManager.get_instance()
 
-        with self._cloud_sync_lock:
-            if LocalRequestHandler._cloud_sync_mgr is None:
-                LocalRequestHandler._cloud_sync_mgr = CloudSyncManager(logger)
-        self.cloud_sync_mgr = LocalRequestHandler._cloud_sync_mgr
+        if not LocalRequestHandler._legacy_cloud_sync_settings_cleared:
+            if genv.get("CLOUD_SYNC_SETTINGS") is not None:
+                genv.set("CLOUD_SYNC_SETTINGS", {}, True)
+            LocalRequestHandler._legacy_cloud_sync_settings_cleared = True
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -147,21 +143,10 @@ class LocalRequestHandler:
             "/_idv-login/defaultChannel": self._get_default_channel,
             "/_idv-login/get-login-delay": self._get_login_delay,
             "/_idv-login/set-login-delay": self._set_login_delay,
-            "/_idv-login/cloud-sync/policy": self._cloud_sync_policy,
-            "/_idv-login/cloud-sync/generate-master-key": self._cloud_sync_generate_key,
-            "/_idv-login/cloud-sync/settings": self._cloud_sync_settings,
-            "/_idv-login/cloud-sync/accounts": self._cloud_sync_accounts,
-            "/_idv-login/cloud-sync/probe": self._cloud_sync_probe,
-            "/_idv-login/cloud-sync/run": self._cloud_sync_run,
-            "/_idv-login/cloud-sync/delete": self._cloud_sync_delete,
-            "/_idv-login/cloud-sync/access-logs": self._cloud_sync_access_logs,
             "/_idv-login/index": self._serve_index,
             "/_idv-login/export-logs": self._export_logs,
             "/_idv-login/restart": self._restart_tool,
-            "/_idv-login/hotfix-status": self._hotfix_status,
-            "/_idv-login/hotfix-apply": self._hotfix_apply,
             "/_idv-login/diagnostics/terminal": self._diagnostics_terminal,
-            "/_idv-login/debug-mode": self._debug_mode,
             "/_idv-login/diagnostics/reset-state": self._diagnostics_reset_state,
             "/_idv-login/open-external-url": self._open_external_url,
             "/_idv-login/proxy-mode": self._get_proxy_mode,
@@ -259,50 +244,6 @@ class LocalRequestHandler:
         body = html.encode("utf-8") if isinstance(html, str) else html
         headers = {"Content-Type": "text/html; charset=utf-8"}
         return status, headers, body
-
-    # -- Cloud sync helpers (ported from common_routes.py) ──
-
-    def _default_cloud_sync_settings(self):
-        return {
-            "consent_ack": False,
-            "remember_level": "none",
-            "saved_master_key": "",
-            "auto_sync": False,
-            "sync_direction": "bidirectional",
-            "scope_type": "all",
-            "scope_game_id": "",
-            "scope_uuids": [],
-            "expire_time": 259200,
-        }
-
-    def _get_cloud_sync_settings(self):
-        settings = genv.get("CLOUD_SYNC_SETTINGS", {})
-        if not isinstance(settings, dict):
-            settings = {}
-        merged = self._default_cloud_sync_settings()
-        merged.update(settings)
-        return merged
-
-    def _save_cloud_sync_settings(self, settings):
-        genv.set("CLOUD_SYNC_SETTINGS", settings, True)
-
-    def _resolve_master_key(self, payload):
-        settings = self._get_cloud_sync_settings()
-        mk = payload.get("master_key", "")
-        return mk if mk else settings.get("saved_master_key", "")
-
-    def _resolve_scope(self, payload):
-        settings = self._get_cloud_sync_settings()
-        return {
-            "type": payload.get("scope_type", settings.get("scope_type", "all")),
-            "game_id": payload.get("scope_game_id", settings.get("scope_game_id", "")),
-            "uuids": (
-                payload.get("scope_uuids", settings.get("scope_uuids", []))
-                if isinstance(payload.get("scope_uuids", settings.get("scope_uuids", [])), list)
-                else []
-            ),
-        }
-
 
     def _pick_qrcode_data(self, channel, game_id):
         """从指定渠道的二维码缓存中获取数据。"""
@@ -1678,182 +1619,6 @@ class LocalRequestHandler:
         except Exception as e:
             return self._json_response(200, {"success": False, "error": str(e)})
 
-    # -- Cloud sync routes ──
-
-    def _cloud_sync_policy(self, args, body, method):
-        return self._json_response(200, {
-            "success": True,
-            "policy": {
-                "storage": "云端仅保存密文，不保存主密钥。系统使用主密钥+不同盐值派生 note_id、note密码、AES密钥。",
-                "credential_levels": {
-                    "none": "不记住主密钥；每次同步手动输入。",
-                    "master_key": "记住主密钥；可用于自动同步。",
-                },
-                "permissions": {
-                    "master_key": "主密钥是唯一凭证，可访问/修改/删除记录，并解密云端密文。",
-                },
-            },
-        })
-
-    def _cloud_sync_generate_key(self, args, body, method):
-        try:
-            payload = body or {}
-            length = int(payload.get("length", 16) or 16)
-            mk = self.cloud_sync_mgr.generate_master_key(length)
-            return self._json_response(200, {
-                "success": True, "master_key": mk,
-                "strength": self.cloud_sync_mgr.evaluate_master_key_strength(mk),
-            })
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_settings(self, args, body, method):
-        if method == "GET":
-            return self._json_response(200, {"success": True, "settings": self._get_cloud_sync_settings()})
-        try:
-            payload = body or {}
-            settings = self._get_cloud_sync_settings()
-            consent_ack = bool(payload.get("consent_ack", False))
-            remember_level = str(payload.get("remember_level", "none"))
-            if remember_level not in ("none", "master_key"):
-                return self._json_response(200, {"success": False, "error": "记住密码级别无效"})
-            auto_sync = bool(payload.get("auto_sync", False))
-            settings["consent_ack"] = consent_ack
-            if auto_sync and not consent_ack:
-                return self._json_response(200, {"success": False, "error": "启用自动同步前请先同意存储与权限说明"})
-            settings["remember_level"] = remember_level
-            settings["auto_sync"] = auto_sync
-            settings["sync_direction"] = str(payload.get("sync_direction", "bidirectional"))
-            settings["scope_type"] = str(payload.get("scope_type", "all"))
-            settings["scope_game_id"] = str(payload.get("scope_game_id", ""))
-            settings["scope_uuids"] = (
-                payload.get("scope_uuids", []) if isinstance(payload.get("scope_uuids", []), list) else []
-            )
-            settings["expire_time"] = int(payload.get("expire_time", 259200) or 259200)
-            mk = str(payload.get("master_key", ""))
-            if mk:
-                strength = self.cloud_sync_mgr.evaluate_master_key_strength(mk)
-                if not strength.get("valid", False):
-                    return self._json_response(200, {"success": False, "error": "主密钥强度不足：至少12位且包含3类字符"})
-            if remember_level == "master_key" and not mk:
-                return self._json_response(200, {"success": False, "error": "选择记住主密钥时，必须提供主密钥"})
-            settings["saved_master_key"] = mk if remember_level == "master_key" else ""
-            self._save_cloud_sync_settings(settings)
-            return self._json_response(200, {"success": True, "settings": settings})
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_accounts(self, args, body, method):
-        try:
-            channels_path = genv.get("FP_CHANNEL_RECORD", "")
-            channels = []
-            if channels_path and os.path.exists(channels_path):
-                with open(channels_path, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                    if isinstance(raw, list):
-                        for item in raw:
-                            channels.append({
-                                "uuid": item.get("uuid", ""),
-                                "name": item.get("name", ""),
-                                "game_id": item.get("game_id", ""),
-                                "channel": (item.get("login_info", {}) or {}).get("login_channel", ""),
-                            })
-            return self._json_response(200, {"success": True, "accounts": channels})
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_probe(self, args, body, method):
-        try:
-            payload = body or {}
-            mk = str(payload.get("master_key", ""))
-            if not mk:
-                return self._json_response(200, {"success": False, "error": "主密钥不能为空"})
-            return self._json_response(200, self.cloud_sync_mgr.probe_remote(mk))
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_run(self, args, body, method):
-        try:
-            payload = body or {}
-            settings = self._get_cloud_sync_settings()
-            if not settings.get("consent_ack", False) and not bool(payload.get("consent_ack", False)):
-                return self._json_response(200, {"success": False, "error": "请先同意云同步存储与权限说明"})
-            action = str(payload.get("action", "sync"))
-            if action == "auto" and not settings.get("auto_sync", False):
-                return self._json_response(200, {"success": True, "skipped": True, "reason": "auto_sync_disabled"})
-            mk = self._resolve_master_key(payload)
-            if not mk:
-                return self._json_response(200, {"success": False, "error": "主密钥不能为空"})
-            strength = self.cloud_sync_mgr.evaluate_master_key_strength(mk)
-            if not strength.get("valid", False):
-                return self._json_response(200, {"success": False, "error": "主密钥强度不足：至少12位且包含3类字符"})
-            scope = self._resolve_scope(payload)
-            expire_time = int(payload.get("expire_time", settings.get("expire_time", 259200)) or 259200)
-            if action == "push":
-                return self._json_response(200, self.cloud_sync_mgr.push(mk, scope, expire_time))
-            if action == "pull":
-                result = self.cloud_sync_mgr.pull(mk)
-                self._refresh_channels_helper()
-                return self._json_response(200, result)
-            direction = str(payload.get("sync_direction", settings.get("sync_direction", "bidirectional")))
-            if direction not in ("push", "pull", "bidirectional"):
-                return self._json_response(200, {"success": False, "error": "同步方向无效"})
-            steps = []
-            if direction in ("pull", "bidirectional"):
-                try:
-                    steps.append(self.cloud_sync_mgr.pull(mk))
-                    self._refresh_channels_helper()
-                except Exception as e:
-                    self.logger.debug("云同步拉取失败", exc_info=e)
-            if direction in ("push", "bidirectional"):
-                try:
-                    steps.append(self.cloud_sync_mgr.push(mk, scope, expire_time))
-                except Exception as e:
-                    self.logger.debug("云同步推送失败", exc_info=e)
-            return self._json_response(200, {"success": True, "action": "sync", "direction": direction, "steps": steps})
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_delete(self, args, body, method):
-        try:
-            payload = body or {}
-            mk = self._resolve_master_key(payload)
-            if not mk:
-                return self._json_response(200, {"success": False, "error": "删除云同步需要主密钥"})
-            result = self.cloud_sync_mgr.delete_remote(mk)
-            settings = self._get_cloud_sync_settings()
-            settings["auto_sync"] = False
-            settings["saved_master_key"] = ""
-            settings["remember_level"] = "none"
-            settings["consent_ack"] = False
-            self._save_cloud_sync_settings(settings)
-            return self._json_response(200, result)
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _cloud_sync_access_logs(self, args, body, method):
-        try:
-            payload = body or {}
-            mk = self._resolve_master_key(payload)
-            if not mk:
-                return self._json_response(200, {"success": False, "error": "查看访问日志需要主密钥"})
-            logs = self.cloud_sync_mgr.fetch_access_logs(mk)
-            return self._json_response(200, {"success": True, "logs": logs})
-        except Exception as e:
-            return self._json_response(200, {"success": False, "error": str(e)})
-
-    def _refresh_channels_helper(self):
-        try:
-            from channelmgr import ChannelManager
-            sync = getattr(app_state.channels_helper, 'db_sync', None)
-            manager = ChannelManager()
-            manager.db_sync = sync
-            if sync:
-                sync.manager = manager
-            app_state.channels_helper = manager
-        except Exception:
-            safe_exception(self.logger, "云同步拉取后刷新账号管理器失败")
-
     # -- Native browser bridge ──
 
     def _native_capabilities(self, args, body, method):
@@ -2133,14 +1898,15 @@ class LocalRequestHandler:
     # -- Utility routes ──
 
     def _serve_index(self, args, body, method):
-        # 版本号为空视为开发环境，同样读取云端 webui，不再回退本地 assets/index.html。
         try:
             cloud_page = CloudRes().get_login_page()
             if cloud_page:
                 return self._html_response(200, cloud_page)
-            return self._html_response(200, const.html)
+            self.logger.error("云端登录页面为空；未加载本地回退页面")
+            return self._json_response(503, {"success": False, "error": "Login page unavailable"})
         except Exception:
-            return self._html_response(200, const.html)
+            safe_exception(self.logger, "加载登录页面失败")
+            return self._json_response(503, {"success": False, "error": "Login page unavailable"})
 
     def _export_logs(self, args, body, method):
         """Export diagnostic logs: save to file and open containing folder."""
@@ -2167,87 +1933,11 @@ class LocalRequestHandler:
         result["success"] = True
         return self._json_response(200, result)
 
-    def _debug_mode(self, args, body, method):
-        from telemetry import SETTING, active, state
-        if method == 'GET':
-            return self._json_response(200, state())
-        if method != 'POST':
-            return self._json_response(405, {'success': False, 'error': 'Method not allowed'})
-        if not isinstance(body, dict) or type(body.get('enabled')) is not bool:
-            return self._json_response(400, {'success': False, 'error': 'enabled must be boolean'})
-        enabled = body['enabled']
-        # A settings change must be durable before any restart is scheduled.
-        if genv.set(SETTING, enabled, True, require_saved=True) is False:
-            return self._json_response(500, {'success': False, 'error': '无法保存调试设置'})
-        if not enabled:
-            from telemetry import stop_telemetry
-            stop_telemetry()
-        result = state(enabled)
-        if enabled != active():
-            import hotfixmgr
-            restart = threading.Timer(0.5, hotfixmgr.restart_self,
-                                      args=('应用调试设置',), kwargs={'debug_mode': enabled})
-            restart.daemon = True
-            restart.start()
-            result['restarting'] = True
-        else:
-            result['restarting'] = False
-        return self._json_response(200, result)
-
-    def _hotfix_status(self, args, body, method):
-        if method != "GET":
-            return self._json_response(405, {"success": False, "error": "Method not allowed"})
-        from hotfixmgr import manual_hotfix_status
-
-        return self._json_response(200, manual_hotfix_status(app_state.cloud_res))
-
-    def _hotfix_apply(self, args, body, method):
-        if method != "POST":
-            return self._json_response(405, {"success": False, "error": "Method not allowed"})
-        from hotfixmgr import apply_pending_hotfixes, manual_hotfix_unavailable, restart_self
-        from nativebridge import NativeTaskRegistry
-
-        ids = body.get("ids") if isinstance(body, dict) else None
-        if (not isinstance(ids, list) or not ids
-                or any(not isinstance(hid, str) or not 1 <= len(hid) <= 256 for hid in ids)):
-            return self._json_response(400, {"success": False, "error": "请选择至少一项热更新"})
-        ids = list(dict.fromkeys(ids))
-        cloudres = app_state.cloud_res
-        reason = manual_hotfix_unavailable(cloudres)
-        if reason:
-            return self._json_response(409, {"success": False, "error": reason})
-        with LocalRequestHandler._hotfix_task_lock:
-            running = NativeTaskRegistry.get(LocalRequestHandler._hotfix_task_id)
-            if running and (running["status"] == "pending" or running.get("restarting")):
-                if running.get("ids") == ids:
-                    return self._json_response(202, {"success": True, "task_id": running["task_id"]})
-                return self._json_response(409, {"success": False, "error": "正在安装热更新"})
-            task_id = NativeTaskRegistry.create("hotfix-apply")
-            NativeTaskRegistry.update(task_id, ids=ids)
-            LocalRequestHandler._hotfix_task_id = task_id
-
-        def apply():
-            try:
-                result = apply_pending_hotfixes(cloudres, ids)
-                NativeTaskRegistry.finish(task_id, restarting=result["success"], **result)
-                if result["success"]:
-                    # Let an existing browser poll read the result before relaunch.
-                    time.sleep(0.8)
-                    restart_self("安装已选热更新", finish_hotfix=True)
-            except Exception:
-                safe_exception(self.logger, "手动热更新任务失败")
-                NativeTaskRegistry.finish(task_id, success=False, restarting=False,
-                                          error="无法安装热更新，请查看本地日志")
-
-        threading.Thread(target=apply, name="hotfix-apply", daemon=True).start()
-        return self._json_response(202, {"success": True, "task_id": task_id})
-
     def _restart_tool(self, args, body, method):
         if method != 'POST':
             return self._json_response(405, {'success': False, 'error': 'Method not allowed'})
-        import hotfixmgr
-        # Reuse the existing cleanup + relaunch procedure after the reply is sent.
-        restart = threading.Timer(0.5, hotfixmgr.restart_self, args=('应用待生效的更改',))
+        from restartmgr import restart_self
+        restart = threading.Timer(0.5, restart_self, args=('用户请求重启',))
         restart.daemon = True
         restart.start()
         return self._json_response(202, {'success': True, 'restarting': True})
@@ -2266,8 +1956,8 @@ class LocalRequestHandler:
         def restart():
             time.sleep(0.5)
             try:
-                import hotfixmgr
-                hotfixmgr.restart_self("工具状态已重置")
+                from restartmgr import restart_self
+                restart_self("工具状态已重置")
             except Exception:
                 safe_exception(self.logger, "重置工具状态后重启失败")
 

@@ -9,7 +9,7 @@ import winreg
 from comtypes import COMObject, COMError
 import webview2_com_interfaces as I
 
-# A hotfix can replace this loader while the packaged interface module is old.
+# Keep loader initialization independent of the packaged interface module.
 # Define the new interfaces locally in that case so the update is self-contained.
 if not hasattr(I, 'ICoreWebView2CustomSchemeRegistration'):
     class _CustomSchemeRegistration(I.IUnknown):

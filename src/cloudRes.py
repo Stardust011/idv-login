@@ -35,12 +35,6 @@ class CloudRes:
     def __init__(self, urls=[], cache_dir='./'):
         # 防止重复初始化
         if not self._initialized:
-            # The macOS packaged entry point imports hotfixmgr before its overlay hook.
-            if sys.platform == 'darwin' and getattr(sys, 'frozen', False):
-                import importlib
-                import hotfixmgr
-                if 'hotfixmgr' in hotfixmgr._get_active_overlay_paths():
-                    importlib.reload(hotfixmgr)
             self.urls = urls
             self.cache_dir = cache_dir
             self.cache_file = os.path.join(cache_dir, 'cache.json')
@@ -469,18 +463,6 @@ class CloudRes:
         if not features:
             return True
         return features.get('downloadable', True)
-
-    def get_hotfixes(self):
-        """返回云端下发的热更新配置列表。
-
-        兼容字段名：hotfix。
-        期望每个元素包含：need_hotfix_version, target_module, target_commit, note。
-        """
-        data = self.local_data or {}
-        hotfixes = data.get("hotfix") or []
-        if not isinstance(hotfixes, list):
-            return []
-        return hotfixes
 
     def get_no_proxy_domains(self):
         """返回云端下发的 NO_PROXY 域名列表。

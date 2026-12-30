@@ -53,7 +53,14 @@ class MiBrowser(WebBrowser):
                 query_dict = parse_qs(parsed_url.fragment)
                 return "access_token" in query_dict.keys()
             return False
-        return "code" in self.parse_url_query(url).keys()
+        from urllib.parse import urlparse
+        parsed_url = urlparse(url)
+        return (
+            parsed_url.scheme == "https"
+            and parsed_url.netloc == "game.xiaomi.com"
+            and parsed_url.path == "/oauthcallback/mioauth"
+            and "code" in self.parse_url_query(url)
+        )
 
     def parseReslt(self, url):
         if self.isQQ:
@@ -78,7 +85,7 @@ class MiBrowser(WebBrowser):
             self.logger.info(f"识别到小米渠道QQ登录")
             self.set_url("https://openmobile.qq.com/oauth2.0/m_authorize?client_id=1106134065&scope=all&redirect_uri=auth://tauth.qq.com/&style=qr&response_type=token")
         if url.toString().startswith("https://game.xiaomi.com/") and "oauthcallback" not in url.toString():
-            self.set_url(f"https://account.xiaomi.com/oauth2/authorize?client_id=2882303761517516898&response_type=code&scope=1%203&redirect_uri=http%3A%2F%2Fgame.xiaomi.com%2Foauthcallback%2Fmioauth&state={generate_md5(str(time.time()))[0:16]}")
+            self.set_url(f"https://account.xiaomi.com/oauth2/authorize?client_id=2882303761517516898&response_type=code&scope=1%203&redirect_uri=https%3A%2F%2Fgame.xiaomi.com%2Foauthcallback%2Fmioauth&state={generate_md5(str(time.time()))[0:16]}")
 
     def qq_login(self):
         """QQ登录方法"""
@@ -146,7 +153,7 @@ class MiLogin:
             "Accept-Encoding": "gzip",
         }
         response = requests.post(
-            "http://account.migc.g.mi.com/migc-sdk-account/getLoginAppAccount_v2",
+            "https://account.migc.g.mi.com/migc-sdk-account/getLoginAppAccount_v2",
             data=utils.generate_unsign_request(params, AES_KEY),
             headers=headers,
             verify=should_verify_ssl()
@@ -175,7 +182,7 @@ class MiLogin:
             "Accept-Encoding": "gzip",
         }
         response = requests.get(
-            "http://account.migc.g.mi.com/misdk/v2/oauth",
+            "https://account.migc.g.mi.com/misdk/v2/oauth",
             params=utils.generate_unsign_request(params, AES_KEY),
             headers=headers,
             verify=should_verify_ssl()
@@ -204,7 +211,7 @@ class MiLogin:
             "Accept-Encoding": "gzip",
         }
         response = requests.get(
-            "http://account.migc.g.mi.com/misdk/v2/oauth",
+            "https://account.migc.g.mi.com/misdk/v2/oauth",
             params=utils.generate_unsign_request(params, AES_KEY),
             headers=headers,
             verify=should_verify_ssl()
@@ -218,7 +225,7 @@ class MiLogin:
             return False
 
     def webLogin(self, on_complete=None):
-        login_url = "http://account.xiaomi.com/fe/service/login/password?sid=newgamecenterweb&qs=%253Fsid%253Dnewgamecenterweb%2526callback%253Dhttps%25253A%25252F%25252Fgame.xiaomi.com%25252Fauth%25252Fmi_login&callback=https%3A%2F%2Fgame.xiaomi.com%2Fauth%2Fmi_login&_sign=GDzEamQvXougqttdJc8mC0nEyRA%3D&serviceParam=%7B%22checkSafePhone%22%3Afalse%2C%22checkSafeAddress%22%3Afalse%2C%22lsrp_score%22%3A0.0%7D&showActiveX=false&theme=&needTheme=false&bizDeviceType=&_locale=zh_CN"
+        login_url = "https://account.xiaomi.com/fe/service/login/password?sid=newgamecenterweb&qs=%253Fsid%253Dnewgamecenterweb%2526callback%253Dhttps%25253A%25252F%25252Fgame.xiaomi.com%25252Fauth%25252Fmi_login&callback=https%3A%2F%2Fgame.xiaomi.com%2Fauth%2Fmi_login&_sign=GDzEamQvXougqttdJc8mC0nEyRA%3D&serviceParam=%7B%22checkSafePhone%22%3Afalse%2C%22checkSafeAddress%22%3Afalse%2C%22lsrp_score%22%3A0.0%7D&showActiveX=false&theme=&needTheme=false&bizDeviceType=&_locale=zh_CN"
         miBrowser=MiBrowser()
         miBrowser.set_url(login_url)
         result=miBrowser.run()

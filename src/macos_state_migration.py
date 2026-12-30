@@ -14,9 +14,9 @@ PREFERENCE_KEYS = frozenset({
     'game_settings', 'game_installation_settings_v1',
     'account_switching_settings', 'account_switching_active_installations',
     'account_switching_wizard_632_offered', 'mpay_account_heads',
-    'CLOUD_SYNC_SETTINGS', 'SCAN_RECORD_ENABLED', 'autoFillData',
+    'SCAN_RECORD_ENABLED', 'autoFillData',
     'ignoredVersions', 'proxy_mode', 'proxy_mode_asked_0403',
-    'proxy_mode_compat_prompted_0420', 'debug_mode_enabled',
+    'proxy_mode_compat_prompted_0420',
     'channel_records_v2_migrated',
 })
 JSON_FILES = {'config.json': dict, 'channels-v2.json': list,
