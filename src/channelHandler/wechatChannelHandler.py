@@ -16,7 +16,6 @@
  along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 import json
-import string
 import time
 import base64
 
@@ -25,6 +24,7 @@ import channelmgr
 
 from cloudRes import CloudRes
 from envmgr import genv
+import app_state
 from logutil import setup_logger
 from ssl_utils import should_verify_ssl
 from channelHandler.channelUtils import getShortGameId
@@ -46,9 +46,10 @@ class myappVeriftResp:
             self.retk = rawJson.get("retk")
             self.rtk = rawJson.get("rtk")
             self.visitorLoginData = rawJson.get("visitorLoginData")
+            self.pay_token = rawJson.get("pay_token")
         except Exception as e:
             self.msg = "Failed to parse json"
-            print(e)
+            setup_logger().error("微信登录结果解析失败: {}", type(e).__name__)
 
     def __json__(self):
         return {
@@ -64,6 +65,7 @@ class myappVeriftResp:
             "retk": self.retk,
             "rtk": self.rtk,
             "visitorLoginData": self.visitorLoginData,
+            "pay_token": self.pay_token,
         }
 
 
@@ -81,6 +83,7 @@ class wechatChannel(channelmgr.channel):
         game_id: str = "",
         session: myappVeriftResp = None,
         uuid: str = "",
+        token_issued_at: int | None = None,
     ) -> None:
         super().__init__(
             login_info,
@@ -92,6 +95,7 @@ class wechatChannel(channelmgr.channel):
             name,
             uuid,
         )
+        self.token_issued_at = last_login_time if token_issued_at is None else token_issued_at
         self.logger = setup_logger()
         self.crossGames = False
         cloudRes = CloudRes()
@@ -101,7 +105,7 @@ class wechatChannel(channelmgr.channel):
         res = cloudRes.get_channelData(self.channel_name, real_game_id)
         if res == None:
             self.logger.error(f"Failed to get channel config for {self.name}")
-            return False
+            raise Exception(f"游戏{real_game_id}-渠道myapp暂不支持，请参照教程联系开发者发起添加请求。")
 
         self.wx_appid = res.get(self.channel_name).get("wx_appid")
         self.channel = res.get(self.channel_name).get("channel")
@@ -112,52 +116,128 @@ class wechatChannel(channelmgr.channel):
         self.uniData = None
         self.session: myappVeriftResp = myappVeriftResp(session) if session != None else None
 
-    def request_user_login(self):
-        if self.session == None:
-            genv.set("GLOB_LOGIN_UUID", self.uuid)
-            resp = self.wechatLogin.webLogin()
-            if resp == None:
-                self.session = None
-                return False
-            self.session = myappVeriftResp(resp)
-            #get user info
-            #https://api.weixin.qq.com/sns/userinfo?access_token=ACCESS_TOKEN&openid=OPENID
+    def request_user_login(self, on_complete=None, *, cancel_event=None, on_qrcode=None):
+        """本次扫码登录：True 成功，False 失败，None 用户取消。"""
+        def cancelled():
+            return cancel_event is not None and cancel_event.is_set()
+
+        def qrcode_ready(data):
+            snapshot = dict(data)
+            def deliver():
+                if not cancelled():
+                    on_qrcode(snapshot)
+            app_state.run_on_main_thread(deliver)
+
+        def fetch():
             try:
-                r = requests.get(
-                    f"https://api.weixin.qq.com/sns/userinfo?access_token={self.session.atk}&openid={self.session.openid}",
-                    verify=should_verify_ssl()
-                )
-                r.encoding="utf-8"
-                self.name=r.json().get("nickname")
-            except:
-                pass
-        else:
-            self.logger.info(f"刷新 ac-token，当前时间: {int(time.time())}，过期时间: {self.last_login_time+self.session.atk_expire}")
+                if cancelled():
+                    return None
+                genv.set("GLOB_LOGIN_UUID", self.uuid)
+                options = {}
+                if cancel_event is not None:
+                    options["cancel_event"] = cancel_event
+                if on_qrcode is not None:
+                    options["on_qrcode"] = qrcode_ready
+                resp = self.wechatLogin.webLogin(**options)
+                if cancelled():
+                    return None
+                if resp is None or resp is False:
+                    return resp
+                if not isinstance(resp, dict) or not all(
+                    resp.get(key) for key in ("atk", "openid", "atk_expire")
+                ):
+                    return False
+                nickname = None
+                try:
+                    r = requests.get(
+                        f"https://api.weixin.qq.com/sns/userinfo?access_token={resp['atk']}&openid={resp['openid']}",
+                        verify=should_verify_ssl(), timeout=(5, 15)
+                    )
+                    nickname = r.json().get("nickname")
+                except Exception:
+                    pass
+                return None if cancelled() else (resp, nickname)
+            except Exception:
+                if cancelled():
+                    return None
+                self.logger.error("微信扫码登录失败")
+                return False
+
+        def accept(result):
+            if cancelled():
+                return None
+            if result is None or result is False:
+                return result
+            try:
+                resp, nickname = result
+                self.session = myappVeriftResp(resp)
+                self.token_issued_at = int(time.time())
+                if nickname:
+                    self.name = nickname
+                self.mark_manual_login_success()
+                return True
+            except Exception:
+                self.logger.error("微信扫码登录结果保存失败")
+                return False
+
+        if on_complete is not None:
+            import threading
+            def worker():
+                result = fetch()
+                app_state.run_on_main_thread(lambda: on_complete(accept(result)))
+            threading.Thread(target=worker, daemon=True).start()
+            return None
+        return accept(fetch())
+
+    def _refresh_session(self):
+        """仅用已有凭证续期；失败时保留原凭证。"""
+        if self.session is None or not self.session.rtk:
+            return False
+        try:
             r = requests.get(
-                f"https://api.weixin.qq.com/sns/oauth2/refresh_token?appid={self.wx_appid}&grant_type=refresh_token&refresh_token={self.session.rtk}",
+                "https://api.weixin.qq.com/sns/oauth2/refresh_token",
+                params={"appid": self.wx_appid, "grant_type": "refresh_token",
+                        "refresh_token": self.session.rtk},
                 verify=should_verify_ssl()
             )
-            if not r.status_code == 200:
-                self.logger.error(f"Refresh token 过期，疑似被顶号，重新唤起扫码登录。{r.text}")
-                self.session = None
-                return self.request_user_login()
-            self.session.rtk = r.json().get("refresh_token")
-            self.session.atk = r.json().get("access_token")
-            self.logger.info(f"微信刷新token返回：{r.json()}")
-        if self.session!=None:
-            self.last_login_time=int(time.time())
+            data = r.json()
+            if r.status_code != 200 or not all(
+                data.get(key) for key in ("access_token", "refresh_token", "expires_in")
+            ) or data.get("errcode"):
+                return False
+            ttl = int(data["expires_in"])
+            if ttl <= 0:
+                return False
+            renewed = self.session.__json__()
+            renewed.update(atk=data["access_token"], rtk=data["refresh_token"],
+                           openid=data.get("openid") or self.session.openid,
+                           atk_expire=ttl)
+            self.session = myappVeriftResp(renewed)
+            self.token_issued_at = int(time.time())
+            try:
+                profile = requests.get(
+                    "https://api.weixin.qq.com/sns/userinfo",
+                    params={"access_token": self.session.atk, "openid": self.session.openid},
+                    verify=should_verify_ssl(), timeout=(5, 15)
+                ).json()
+                if profile.get("nickname"):
+                    self.name = str(profile["nickname"])
+            except Exception:
+                pass
             return True
-        return False
+        except Exception:
+            self.logger.error("微信凭证续期失败")
+            return False
 
     def is_token_valid(self):
         #	/sns/auth
-        if self.session != None and self.last_login_time+self.session.atk_expire > int(time.time()):
+        if self.session != None and self.token_issued_at+self.session.atk_expire > int(time.time()):
             r = requests.get(
                     f"https://api.weixin.qq.com/sns/auth?access_token={self.session.atk}&openid={self.session.openid}",
                     verify=should_verify_ssl()
                 )
-            self.logger.debug(r.json())
-            return r.json().get("errcode")==0
+            result = r.json()
+            return result.get("errcode")==0
         else:
             return False
 
@@ -178,6 +258,7 @@ class wechatChannel(channelmgr.channel):
             game_id=data.get("game_id", ""),
             session=data.get("session_json", None),
             uuid=data.get("uuid", ""),
+            token_issued_at=data.get("token_issued_at", data.get("last_login_time", 0)),
         )
 
     def _get_extra_data(self):
@@ -196,7 +277,7 @@ class wechatChannel(channelmgr.channel):
 
 
     def _build_extra_unisdk_data(self) -> str:
-        fd = genv.get("FAKE_DEVICE")
+        fd = app_state.fake_device
         res = {
             "SAUTH_STR": "",
             "SAUTH_JSON": "",
@@ -225,51 +306,96 @@ class wechatChannel(channelmgr.channel):
 
         return json.dumps(res)
 
-    def get_uniSdk_data(self, game_id: str = ""):
+    def get_uniSdk_data(self, game_id: str = "", on_complete=None, *, interactive=True):
+        """获取 UniSDK 登录数据，支持异步模式。
+        
+        当 token 过期需要重新登录时，可异步执行登录流程。
+        
+        Args:
+            game_id: 游戏ID
+            on_complete: 异步回调函数，接收登录数据或 None
+        """
         genv.set("GLOB_LOGIN_UUID", self.uuid)
         if game_id == "":
             game_id = self.game_id
         self.logger.info(f"Get unisdk data for {self.name}")
         import channelHandler.channelUtils as channelUtils
 
-        if not self.is_token_valid():
-            self.request_user_login()
+        def _build_unisdk_data():
+            """构建 UniSDK 数据的实际逻辑"""
+            self.uniBody = channelUtils.buildSAUTH(
+                self.channel_name,
+                self.channel_name,
+                self.session.openid,
+                self.session.atk,
+                getShortGameId(game_id),
+                "2.2.2",
+                {
+                    "get_access_token": "1",
+                    "extra_data": self._get_extra_data(),
+                },
+            )
+            fd = app_state.fake_device
+            self.uniData = channelUtils.postSignedData(
+                self.uniBody, getShortGameId(game_id), True
+            )
 
-        self.uniBody = channelUtils.buildSAUTH(
-            self.channel_name,
-            self.channel_name,
-            self.session.openid,
-            self.session.atk,
-            getShortGameId(game_id),
-            "2.2.2",
-            {
-                "get_access_token": "1",
-                "extra_data": self._get_extra_data(),
-            },
-        )
-        fd = genv.get("FAKE_DEVICE")
-        self.logger.info(json.dumps(self.uniBody))
-        self.uniData = channelUtils.postSignedData(
-            self.uniBody, getShortGameId(game_id), True
-        )
+            self.uniSDKJSON = json.loads(
+                base64.b64decode(self.uniData["unisdk_login_json"]).decode()
+            )
+            res = {
+                "user_id": self.session.openid,
+                "token": self.session.atk,
+                "login_channel": self.channel_name,
+                "udid": fd["udid"],
+                "app_channel": self.channel_name,
+                "sdk_version": "2.2.2",
+                "jf_game_id": getShortGameId(game_id),
+                "pay_channel": self.channel_name,
+                "extra_data": "",
+                "extra_unisdk_data": self._build_extra_unisdk_data(),
+                "gv": "157",
+                "gvn": "1.5.80",
+                "cv": "a1.5.0",
+            }
+            return res
 
-        self.logger.info(f"Get unisdk data for {self.uniData}")
-        self.uniSDKJSON = json.loads(
-            base64.b64decode(self.uniData["unisdk_login_json"]).decode()
-        )
-        res = {
-            "user_id": self.session.openid,
-            "token": self.session.atk,
-            "login_channel": self.channel_name,
-            "udid": fd["udid"],
-            "app_channel": self.channel_name,
-            "sdk_version": "2.2.2",
-            "jf_game_id": getShortGameId(game_id),
-            "pay_channel": self.channel_name,
-            "extra_data": "",
-            "extra_unisdk_data": self._build_extra_unisdk_data(),
-            "gv": "157",
-            "gvn": "1.5.80",
-            "cv": "a1.5.0",
-        }
-        return res
+        def _on_login_ready():
+            """登录完成后构建数据"""
+            try:
+                result = _build_unisdk_data()
+                if on_complete:
+                    on_complete(result)
+                return result
+            except Exception as e:
+                self.logger.error("构建 UniSDK 数据失败")
+                if on_complete:
+                    on_complete(False)
+                return False
+
+        try:
+            valid = not self.is_login_expired(game_id) and self.is_token_valid()
+        except Exception:
+            if not interactive:
+                raise
+            valid = False
+        if not valid:
+            if self._refresh_session():
+                return _on_login_ready()
+            if not interactive:
+                if on_complete is not None:
+                    on_complete(False)
+                    return None
+                return False
+            if on_complete is not None:
+                def _on_login_done(success):
+                    if success is True:
+                        _on_login_ready()
+                    else:
+                        on_complete(success)
+                self.request_user_login(on_complete=_on_login_done)
+                return None
+            result = self.request_user_login()
+            if result is not True:
+                return result
+        return _on_login_ready()

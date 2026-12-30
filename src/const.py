@@ -6,7 +6,16 @@ manual_login_channels = [
     {"name": "华为账号", "channel": "huawei"},
     {"name": "vivo账号", "channel": "nearme_vivo"},
     {"name": "应用宝（微信）", "channel": "myapp"},
+    {"name": "应用宝（QQ）", "channel": "myapp_qq"},
     {"name": "Oppo账号", "channel": "oppo"},
+    {"name": "哔哩哔哩账号", "channel": "bilibili_sdk"},
+    {"name": "荣耀账号", "channel": "honor_sdk"},
+    {"name": "九游账号", "channel": "uc_platform"},
+    {"name": "4399账号", "channel": "4399com"},
+    {"name": "360账号", "channel": "360_assistant"},
+    {"name": "百度（旧版渠道）", "channel": "baidu", "min_version": "6.3.3-beta"},
+    {"name": "联想", "channel": "lenovo_open", "min_version": "6.3.3-beta"},
+    {"name": "果盘账号", "channel": "guopan", "min_version": "6.3.3-beta"},
 ]
 
 
@@ -257,7 +266,7 @@ html = r"""<!DOCTYPE html>
                 <a href="https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3" target="_blank" class="text-decoration-none">官方教程</a>
             </p>
             <p class="small">
-                <a href="https://www.yuque.com/keygen/kg2r5k/xl9zosrwviyc54nu" target="_blank" class="text-decoration-none">出现问题？</a>
+                <a href="https://www.yuque.com/keygen/kg2r5k/sni3150i6dfykkt1" target="_blank" class="text-decoration-none">出现问题？</a>
             </p>
         </footer>
     </div>
@@ -372,25 +381,62 @@ html = r"""<!DOCTYPE html>
             });
         }
 
-        function switchChannel(uuid) {
-            fetch(`/_idv-login/switch?uuid=${uuid}`)
-                .then(response => response.json())
-                .then(data => {
-                    if (data.current == uuid) {
-                        swal({
-                            title: "模拟登录成功",
-                            icon: "success",
-                            button: "确定",
-                        });
-                        location.reload();
-                    } else {
-                        swal({
-                            title: "登录失败",
-                            icon: "error",
-                            button: "确定",
-                        });
-                    }
+        async function switchChannel(uuid) {
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 5 * 60 * 1000);
+
+            async function readResult(url) {
+                const response = await fetch(url, { signal: controller.signal });
+                if (!response.ok) throw new Error("无法读取登录状态");
+                return response.json();
+            }
+
+            try {
+                let data = await readResult(`/_idv-login/switch?uuid=${encodeURIComponent(uuid)}`);
+                if (data.status === "pending") {
+                    if (!data.task_id) throw new Error("登录任务缺少编号");
+                    const statusUrl = `/_idv-login/switch-status?task_id=${encodeURIComponent(data.task_id)}`;
+                    swal({
+                        title: "正在处理登录",
+                        icon: "info",
+                        buttons: false,
+                        closeOnClickOutside: false,
+                        closeOnEsc: false,
+                    });
+                    do {
+                        data = await readResult(statusUrl);
+                        if (data.status === "pending") {
+                            await new Promise(resolve => setTimeout(resolve, 750));
+                        }
+                    } while (data.status === "pending");
+                    if (data.status !== "done") throw new Error("登录任务状态不可用");
+                }
+
+                const asyncSuccess = data.status === "done" && data.success !== false
+                    && data.result !== undefined && data.result !== false && data.result !== null;
+                if (data.cancelled === true) {
+                    swal({ title: "已取消登录", icon: "info", button: "确定" });
+                } else if (data.current === uuid || asyncSuccess) {
+                    swal({ title: "模拟登录成功", icon: "success", button: "确定" });
+                    location.reload();
+                } else {
+                    swal({
+                        title: "登录失败",
+                        text: data.error || "请检查登录窗口后再试。",
+                        icon: "error",
+                        button: "确定",
+                    });
+                }
+            } catch {
+                swal({
+                    title: "未能确认登录结果",
+                    text: "请先检查游戏或登录窗口的状态，再决定是否重试。",
+                    icon: "warning",
+                    button: "确定",
                 });
+            } finally {
+                clearTimeout(timeout);
+            }
         }
         function defaultChannel(uuid) {
             game_id = getQueryVariable("game_id");

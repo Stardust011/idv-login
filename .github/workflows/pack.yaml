@@ -1,18 +1,19 @@
 name: Build and Package
 
 permissions:
-  contents: write
+  contents: read
 
 on:
     workflow_dispatch:
-    push:
-        paths:
-            - 'src/**'
-            - 'requirements.txt'
-            - '.github/workflows/pack.yaml'
+      inputs:
+        macos_version:
+          description: 'macOS 构建版本；开发测试请保留 +mac.dev'
+          type: string
+          required: true
+          default: 'v6.3.5-stable+mac.dev'
 
 jobs:
-  build:
+  build-windows:
     runs-on: windows-latest
 
     strategy:
@@ -23,13 +24,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Cache Python Embedded (with dependencies)
+        id: cache-python
+        uses: actions/cache@v4
+        with:
+          path: python-embed
+          key: windows-python-embed-deps-v2-${{ matrix.python-version }}-${{ hashFiles('requirements.txt') }}
+
       - name: Download Python Embedded
+        if: steps.cache-python.outputs.cache-hit != 'true'
         run: |
           Invoke-WebRequest -Uri https://www.python.org/ftp/python/${{ matrix.python-version }}/python-${{ matrix.python-version }}-embed-amd64.zip -OutFile python-embed.zip
           Expand-Archive python-embed.zip -DestinationPath python-embed
 
           $pthFile = Get-ChildItem -Path python-embed -Filter "python*._pth" | Select-Object -First 1
-          # 读取内容，取消注释 "import site"，或者如果不存在则追加
           $content = Get-Content $pthFile.FullName
           if ($content -match "#\s*import site") {
               $content = $content -replace "#\s*import site", "import site"
@@ -39,6 +47,7 @@ jobs:
           $content | Set-Content $pthFile.FullName -Encoding UTF8
 
       - name: Set up Python Embedded
+        if: steps.cache-python.outputs.cache-hit != 'true'
         run: |
           Invoke-WebRequest -Uri https://bootstrap.pypa.io/get-pip.py -OutFile get-pip.py
           .\python-embed\python.exe get-pip.py
@@ -47,12 +56,14 @@ jobs:
         shell: pwsh
 
       - name: Install dependencies
+        if: steps.cache-python.outputs.cache-hit != 'true'
         run: |
           .\python-embed\python.exe -m pip install -r requirements.txt
-      
-      - name: Install pywin32 (Windows)
-        if: runner.os == 'Windows'
-        run: .\python-embed\python.exe -m pip install pywin32
+          .\python-embed\python.exe -m pip install pywin32
+
+      - name: Stage signed Microsoft WebView2 loader
+        run: ./python-embed/python.exe tools/prepare_webview2_loader.py
+        shell: pwsh
 
       - name: Insert build info
         run: |
@@ -62,55 +73,55 @@ jobs:
           $versionInfo | Out-File -FilePath src/buildinfo.py -Encoding utf8 -Append
         shell: pwsh
 
-      - name: Compile Python files to .pyc
+      - name: Compile application Python files
         run: |
-            .\python-embed\python.exe  -m compileall src
+          .\python-embed\python.exe -m compileall -b src
+          if ($LASTEXITCODE -ne 0) { throw "Application compilation failed" }
         shell: pwsh
 
-      - name: Generate verification data
-        run: |
-            .\python-embed\python.exe tools/generate_verification.py `
-              --src-root src `
-              --start-bat tools/点我启动工具.bat `
-              --verification-file ext/verification.json `
-              --commit-sha "${{ github.sha }}"
-        shell: pwsh
-
-      - name: Commit verification data to remote
-        if: github.ref == 'refs/heads/main'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ext/verification.json
-          if (git diff --cached --quiet) {
-            echo "No verification changes to commit."
-          } else {
-            git commit -m "chore: update ext/verification.json [skip ci]"
-            git push origin HEAD:${{ github.ref_name }}
-          }
-        shell: pwsh
-
-      - name: Normalize compiled files layout
-        run: |
-            Get-ChildItem -Recurse -Filter '*.pyc' | ForEach-Object {
-                $newName = $_.Name -replace '\.cpython-3\d+', ''
-                if (Test-Path -Path (Join-Path -Path $_.DirectoryName -ChildPath $newName)) {
-                    Remove-Item -Path (Join-Path -Path $_.DirectoryName -ChildPath $newName) -Force
-                }
-                Rename-Item -Path $_.FullName -NewName $newName
-            }
-            Get-ChildItem -Recurse -Filter '*.pyc' | ForEach-Object { Move-Item $_.FullName -Destination $_.Directory.Parent.FullName }
-            Get-ChildItem -Recurse -Filter '*.py' | Remove-Item -Force
-            Get-ChildItem -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
-        shell: pwsh
-      
       - name: Package application
         run: |
           mkdir dist
           Copy-Item -Recurse -Force python-embed dist/python-embed
           Copy-Item -Recurse -Force src dist/src
+          New-Item -ItemType Directory -Force -Path dist/assets | Out-Null
+          Copy-Item -Force assets/mpay.dll dist/assets/mpay.dll
+          Copy-Item -Force assets/mpay_default_skin.zip dist/assets/mpay_default_skin.zip
           Copy-Item -Force tools/点我启动工具.bat dist/点我启动工具.bat
         shell: pwsh
+
+      - name: Set up packaging tools (not shipped)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Slim staged Qt runtime
+        run: |
+          python -m pip install pefile==2024.8.26
+          if ($LASTEXITCODE -ne 0) { throw "Packaging tools installation failed" }
+          python tools/slim_windows_qt.py --qt-root dist/python-embed/Lib/site-packages/PyQt6 --source-root src --report build-reports/windows-qt-size.json --apply
+          if ($LASTEXITCODE -ne 0) { throw "Qt packaging analysis failed" }
+          # The non-Windows browser implementations are not shipped on Windows.
+          Get-ChildItem dist/src -Recurse -File | Where-Object {
+            $_.Name -match '^(?:.+_legacy|web_uimgr)(?:\.[^.]+)*\.(?:py|pyc)$'
+          } | Remove-Item -Force
+          Get-ChildItem -Path dist/src -Recurse -Filter '*.py' | Remove-Item -Force
+          Get-ChildItem -Path dist -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+        shell: pwsh
+
+      - name: Check staged Windows Qt runtime
+        run: |
+          .\dist\python-embed\python.exe -B -u -X faulthandler tools/smoke_windows_qt.py assets/icon.ico
+          if ($LASTEXITCODE -ne 0) { throw "Qt packaging smoke check failed ($LASTEXITCODE)" }
+        shell: pwsh
+
+      - name: Archive Qt size report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-qt-size-report
+          path: build-reports/windows-qt-size.json
+          if-no-files-found: warn
 
       - name: Install Inno Setup
         run: choco install innosetup -y
@@ -118,7 +129,7 @@ jobs:
 
       - name: Download Chinese language file
         run: |
-          Invoke-WebRequest -Uri https://github.com/jrsoftware/issrc/raw/main/Files/Languages/Unofficial/ChineseSimplified.isl -OutFile inno/ChineseSimplified.isl
+          Invoke-WebRequest -Uri https://github.com/jrsoftware/issrc/raw/main/Files/Languages/ChineseSimplified.isl -OutFile inno/ChineseSimplified.isl
         shell: pwsh
 
       - name: Build installer
@@ -136,6 +147,39 @@ jobs:
       - name: Archive production artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: production-artifacts
+          name: windows-installer
           path: |
             .\dist-installer\idv-login-${{github.ref_name}}-Py${{ matrix.python-version }}.exe
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build code with the published macOS runtimes (no uploads)
+        env:
+          VERSION: ${{ inputs.macos_version }}
+        run: |
+          python tools/build_macos_portable.py \
+            --version "$VERSION" --output "$RUNNER_TEMP/macos-staging.zip" \
+            --reuse-runtime assets/macos-runtime-components.json
+          python tools/publish_macos_cdn.py \
+            --bundle "$RUNNER_TEMP/macos-staging.zip" \
+            --manifest "$RUNNER_TEMP/macos-staging.manifest.json" --output dist-macos
+      - name: Archive macOS release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-portable
+          path: |
+            dist-macos/*-mac-code.zip
+            dist-macos/run-mac-staging.sh
+            dist-macos/macos-runtime-manifest.json
+          if-no-files-found: error
+      - name: Archive macOS verification records
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verification-macos
+          path: dist-macos/*.verification.json
+          if-no-files-found: error

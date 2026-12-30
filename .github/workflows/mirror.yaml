@@ -1,34 +1,63 @@
 name: Sync
 
+permissions:
+  contents: read
+
 on:
   push:
+    branches: [main]
   workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: mirror-main
+  cancel-in-progress: false
+
 jobs:
-  sync-jihulab:
-    runs-on: ubuntu-latest
-
-    steps:
-        - uses: actions/checkout@v3
-          with:
-            fetch-depth: 0
-        - name: Mirror to JiHuLab
-          uses: yesolutions/mirror-action@master
-          with:
-            REMOTE: 'https://jihulab.com/KKeygenn/idv-login.git'
-            GIT_USERNAME: KKeygenn
-            GIT_PASSWORD: ${{ secrets.GITLAB_TOKEN }}
-
   sync-gitee:
     runs-on: ubuntu-latest
 
     steps:
-        - uses: actions/checkout@v3
+        - uses: actions/checkout@v4
           with:
             fetch-depth: 0
+            ref: main
 
         - name: Mirror to Gitee
-          uses: yesolutions/mirror-action@master
+          uses: yesolutions/mirror-action@662fce0eced8996f64d7fa264d76cddd84827f33
           with:
             REMOTE: 'https://gitee.com/opguess/idv-login.git'
             GIT_USERNAME: opguess
             GIT_PASSWORD: ${{ secrets.GITEE_TOKEN }}
+
+  sync-gitea:
+    runs-on: ubuntu-latest
+
+    steps:
+        - uses: actions/checkout@v4
+          with:
+            fetch-depth: 0
+            ref: main
+            persist-credentials: false
+
+        - name: Sync to Gitea over HTTPS
+          env:
+            GITEA_HTTPS_URL: ${{ secrets.GITEA_HTTPS_URL }}
+            GITEA_USERNAME: ${{ secrets.GITEA_USERNAME }}
+            GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+            GIT_TERMINAL_PROMPT: "0"
+          run: |
+            set -eu
+            umask 077
+            export GIT_ASKPASS="$(mktemp "$RUNNER_TEMP/gitea-askpass.XXXXXX")"
+            trap 'rm -f "$GIT_ASKPASS"' EXIT
+            cat > "$GIT_ASKPASS" <<'ASKPASS'
+            #!/bin/sh
+            case "$1" in
+              Username*) printf '%s\n' "$GITEA_USERNAME" ;;
+              Password*) printf '%s\n' "$GITEA_TOKEN" ;;
+              *) exit 1 ;;
+            esac
+            ASKPASS
+            chmod 700 "$GIT_ASKPASS"
+            LC_ALL=C python3 tools/mirror_gitea_branches.py

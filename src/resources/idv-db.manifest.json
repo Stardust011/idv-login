@@ -1,0 +1,32 @@
+{
+  "abi": 6,
+  "sha256": "ce044fbbad7ea9172c31f874b03f51fd67dced4761e887a445f2ae52508023c6",
+  "source_commit": "6ba593dbadd86be127303d542e0dea25d1923c6b",
+  "protected": true,
+  "imports": [],
+  "exports": [
+    "memory",
+    "alloc",
+    "release",
+    "invoke",
+    "result_ptr",
+    "result_len"
+  ],
+  "hardening": {
+    "revision": 1,
+    "business_strings": "local-scrubbed",
+    "core": "merged-native-obfuscated",
+    "state": "encoded-digest-and-split-permuted-aes",
+    "coverage": {
+      "codec_strings": 5,
+      "module_strings": 51,
+      "merged_groups": 6,
+      "core_functions": 9,
+      "virtualized_core_functions": 0,
+      "module_functions": 26,
+      "sqlite_functions": 2305,
+      "noio_functions": 8
+    },
+    "sqlite_and_noio": true
+  }
+}

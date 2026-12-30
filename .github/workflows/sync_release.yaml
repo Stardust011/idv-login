@@ -1,14 +1,47 @@
 name: Sync Release
 
+permissions:
+  contents: write
+
 on:
   release:
     types:
       - published
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '要同步的精确版本标签（包括 beta）'
+        required: true
+        type: string
+      skip_quark_upload:
+        description: '仅在确认此版本已上传夸克后启用，恢复后续发布步骤'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
+      skip_quark_upload:
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: sync-release-${{ inputs.release_tag || github.event.release.tag_name }}
+  cancel-in-progress: false
 
 jobs:
+  mirror-source:
+    uses: ./.github/workflows/mirror.yaml
+    secrets: inherit
+
   sync_release:
+    needs: mirror-source
     runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.selected_release.outputs.tag }}
 
     steps:
       - name: Checkout code
@@ -24,34 +57,57 @@ jobs:
         with:
           python-version: 3.12
 
-      - name: Get latest release
-        id: latest_release
+      - name: Get exact release
+        id: selected_release
         uses: actions/github-script@v7
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const release = await github.rest.repos.getLatestRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo
-            });
-            console.log(release.data);
-            return release.data;
-
-
-
-      - name: Download release assets to a local Dir
-        id: download_assets
         env:
-          release_data: ${{(steps.latest_release.outputs.result)}}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        with:
+          script: |
+            const tag = process.env.RELEASE_TAG;
+            if (!/^v[0-9]+(\.[0-9]+)+-(stable|beta)$/.test(tag || '')) {
+              throw new Error('An exact release tag is required.');
+            }
+            const {data} = await github.rest.repos.getReleaseByTag({
+              ...context.repo, tag
+            });
+            if (data.draft) throw new Error('Cannot sync a draft release.');
+            const names = data.assets.map(asset => asset.name);
+            const installer = data.assets.find(asset => asset.name === 'run-mac-staging.sh');
+            const code = data.assets.find(asset => asset.name === `idv-login-${tag}-mac-code.zip`);
+            if (!names.some(name => name.endsWith('.exe')) ||
+                !(installer && code) && !names.some(name => name.endsWith('-mac'))) {
+              throw new Error('Windows or macOS release asset is missing.');
+            }
+            if (installer && code && !(data.body || '').includes('### macOS 安装说明')) {
+              const body = (data.body || '') + [
+                '', '', '### macOS 安装说明', '',
+                '适用于 Apple Silicon、macOS 15 及以上。安装器自动选择 Wine：macOS 15–26 使用 x86_64＋Rosetta 2，27 及以上使用 ARM64。详见[macOS 教程](https://docs.snakekiss.com/macos/)。', '',
+                `1. 下载[工具代码 ZIP](${code.browser_download_url})，ZIP 不要解压。`,
+                '2. 安装最新稳定版时，推荐在终端运行下面的在线命令；按提示输入管理员密码，再拖入配套代码 ZIP。', '',
+                '```bash',
+                'bash <(curl -fsSL https://raw.githubusercontent.com/KKeygen/idv-login/main/run-mac.sh)',
+                '```', '',
+                '3. 安装器会校验文件并自动下载 Python、Wine 和依赖。完成后打开桌面的 `IDV-LOGIN.command`，在工具中导入或下载游戏。', '',
+                `在线入口始终获取最新稳定版脚本。安装测试版、旧版本，或在线入口不可用时，请下载本版本配套的[安装脚本](${installer.browser_download_url})，在终端输入 \`bash \` 后拖入脚本运行。夸克 macOS 包已附带配套 SH。`, '',
+                '升级前先退出旧工具。迁移范围及旧版安装方法见教程；确认账号和游戏记录齐全前，请保留旧数据。'
+              ].join('\n');
+              await github.rest.repos.updateRelease({...context.repo, release_id: data.id, body});
+            }
+            core.setOutput('tag', data.tag_name);
+
+      - name: Download exact release assets
+        if: ${{ !inputs.skip_quark_upload }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.selected_release.outputs.tag }}
         run: |
           mkdir -p tmps
-          echo '${{ steps.latest_release.outputs.result }}' | jq -r '.assets[] | select(.name | test("\\.exe$|mac$|\\.zip$")) | .browser_download_url' | while read url; do
-            echo "Downloading: $url"
-            wget -P tmps "$url"
-          done
-          ls -la tmps/
+          gh release download "$RELEASE_TAG" --dir tmps --pattern '*.exe' --pattern '*-mac' --pattern '*.zip' --pattern '*.sh'
 
       - name: Create compressed archives
+        if: ${{ !inputs.skip_quark_upload }}
         run: |
           cd tmps
           
@@ -73,8 +129,11 @@ jobs:
             echo "Created 最新版-${current_date}.zip"
           fi
           
-          # 压缩所有mac文件
-          if ls *mac 1> /dev/null 2>&1; then
+          # 新版把配套 SH 与代码 ZIP 放在一起；旧版本保留原同步方式。
+          if [ -f run-mac-staging.sh ]; then
+            zip -j "MacOSVer（只在苹果电脑上使用，一般人不要下！）.zip" run-mac-staging.sh *-mac-code.zip
+            rm -- *-mac-code.zip
+          elif ls *mac 1> /dev/null 2>&1; then
             zip -r "MacOSVer（只在苹果电脑上使用，一般人不要下！）.zip" *mac
             echo "Created MacOSVer（只在苹果电脑上使用，一般人不要下！）.zip"
           fi
@@ -82,11 +141,12 @@ jobs:
           ls -la *.zip
 
       - name: Upload to Quark Drive
+        if: ${{ !inputs.skip_quark_upload }}
         env:
           QUARK_COOKIES_B64: ${{ secrets.QUARK_COOKIES_B64 }}
           QUARK_PDIR_FID: ${{ secrets.QUARK_PDIR_FID }}
         run: |
-          pip install requests
+          pip install -q requests==2.33.1
           
           cd tmps
           
@@ -98,18 +158,31 @@ jobs:
             fi
           done
 
+  publish-gitee:
+    needs: sync_release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Release to Gitee
         id: release
         env:
           UPLOAD_PRE_URL: ${{ secrets.SECRET_UPLOAD_PRE_URL }}
           UPLOAD_URL: ${{ secrets.SECRET_UPLOAD_URL}}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.sync_release.outputs.release_tag }}
           GITEE_TOKEN: ${{secrets.GITEE_TOKEN }}
           GITEE_ROPE: ${{ secrets.GITEE_ROPE }}
         run: |
-          pip install requests_toolbelt
-          pip install requests
+          pip install -q requests==2.33.1 requests_toolbelt==1.0.0
           python tools/release_upload.py tmp
 
-
-      
+  update-resources:
+    needs: [sync_release, publish-gitee]
+    uses: ./.github/workflows/update_json.yaml
+    with:
+      release_tag: ${{ needs.sync_release.outputs.release_tag }}
+    secrets: inherit

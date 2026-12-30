@@ -7,11 +7,15 @@
 
 
 项目仓库：[click](https://github.com/KKeygen/idv-login)
-教程：[click](https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3)
+教程：[语雀使用教程](https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3)
 
 ## 1. 使用方式
 
-### 使用预编译版本
+### macOS 用户
+
+请参阅 [macOS 使用教程](https://docs.snakekiss.com/macos/)（仅支持 Apple Silicon）
+
+### 使用预编译版本（Windows）
 1. 从本仓库的``release``页下载最新版本的可执行文件(*.exe)
 - **注:如果你使用的是`Windows7`，请下载带有`Py3.8`后缀的版本；如果你使用的是`Windows8`及以上版本，两者均可，推荐下载带有`Py3.12`后缀的版本**)
 - 下载完成后，**强烈建议**校验其``sha256``是否与 ``release``中``.sha256``的值相同。
@@ -80,7 +84,8 @@ pyinstaller -F src/main.py -n idv-login-v10beta.exe -i assets/icon.ico --version
 以下渠道由于Token过期较快，需要本工具存储渠道服的session（而不是扫码时能接触到的Token）进行刷新。涉及模拟手机端SDK的行为。
 | 渠道 | 描述 |
 |------|------|
-| 九游 | Token过期很快，难度高 |
+| ~~九游~~ | 已经解决 |
+| ~~4399~~ | 已经解决 |
 
 一个渠道服登录实现的类模板在[这里](src/channelHandler/miChannelHandler.py)。
 

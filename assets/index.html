@@ -8,6 +8,126 @@
     <link rel="icon"
         href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+P+/HgAFdwI2QOQjeQAAAABJRU5ErkJggg==">
 
+    <!--
+        CDN 代理 hooks: 当页面通过 idvlogin:// 自定义 scheme 加载时,
+        外部 https:// 资源无法直接加载 (嵌入式 Chromium 会继承系统代理),
+        需要将 URL 重写为 idvlogin://cdn/... 由 Python 端代理获取.
+        普通 HTTP/HTTPS 页面则不做任何修改.
+    -->
+    <script>
+        (function () {
+            if (window.location.protocol !== 'idvlogin:') return;
+
+            var CDN = 'idvlogin://cdn/';
+            var OPEN = 'idvlogin://open/';
+
+            function _cdnRewrite(url) {
+                if (typeof url === 'string' && /^https?:\/\//.test(url)) {
+                    return CDN + url.replace('://', '/');
+                }
+                return url;
+            }
+
+            function _openRewrite(url) {
+                if (typeof url === 'string' && /^https?:\/\//.test(url)) {
+                    return OPEN + url.replace('://', '/');
+                }
+                return url;
+            }
+
+            // Hook HTMLScriptElement.prototype.src
+            var _sd = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+            if (_sd && _sd.set) {
+                Object.defineProperty(HTMLScriptElement.prototype, 'src', {
+                    set: function (v) { _sd.set.call(this, _cdnRewrite(v)); },
+                    get: _sd.get, configurable: true
+                });
+            }
+
+            // Hook HTMLLinkElement.prototype.href
+            var _ld = Object.getOwnPropertyDescriptor(HTMLLinkElement.prototype, 'href');
+            if (_ld && _ld.set) {
+                Object.defineProperty(HTMLLinkElement.prototype, 'href', {
+                    set: function (v) { _ld.set.call(this, _cdnRewrite(v)); },
+                    get: _ld.get, configurable: true
+                });
+            }
+
+            // Hook HTMLImageElement.prototype.src
+            var _id = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+            if (_id && _id.set) {
+                Object.defineProperty(HTMLImageElement.prototype, 'src', {
+                    set: function (v) { _id.set.call(this, _cdnRewrite(v)); },
+                    get: _id.get, configurable: true
+                });
+            }
+
+            // Hook HTMLAnchorElement.prototype.href – rewrite external links
+            var _ahd = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'href');
+            if (_ahd && _ahd.set) {
+                Object.defineProperty(HTMLAnchorElement.prototype, 'href', {
+                    set: function (v) { _ahd.set.call(this, _openRewrite(v)); },
+                    get: _ahd.get, configurable: true
+                });
+            }
+
+            // Hook setAttribute (safety net for CDN resources + external links)
+            var _sa = Element.prototype.setAttribute;
+            Element.prototype.setAttribute = function (name, value) {
+                if (typeof value === 'string' && /^https?:\/\//.test(value)) {
+                    var t = this.tagName;
+                    if ((t === 'SCRIPT' && name === 'src') ||
+                        (t === 'LINK' && name === 'href') ||
+                        (t === 'IMG' && name === 'src')) {
+                        value = _cdnRewrite(value);
+                    } else if (t === 'A' && name === 'href') {
+                        value = _openRewrite(value);
+                    }
+                }
+                return _sa.call(this, name, value);
+            };
+
+            // Override window.open – navigate to idvlogin://open/ (caught by acceptNavigationRequest)
+            window.open = function (url) {
+                if (url && /^https?:\/\//.test(url)) {
+                    window.location.href = OPEN + url.replace('://', '/');
+                }
+                return null;
+            };
+
+            // Rewrite existing <a> hrefs on DOMContentLoaded (parser bypasses JS setters)
+            function _rewriteAnchors(root) {
+                var links = root.querySelectorAll('a[href^="http://"], a[href^="https://"]');
+                for (var i = 0; i < links.length; i++) {
+                    var href = links[i].getAttribute('href');
+                    links[i].removeAttribute('target');
+                    _sa.call(links[i], 'href', OPEN + href.replace('://', '/'));
+                }
+            }
+            document.addEventListener('DOMContentLoaded', function () { _rewriteAnchors(document); });
+
+            // MutationObserver for dynamically added <a> elements
+            new MutationObserver(function (mutations) {
+                mutations.forEach(function (m) {
+                    m.addedNodes.forEach(function (node) {
+                        if (node.nodeType !== 1) return;
+                        if (node.tagName === 'A') {
+                            var h = node.getAttribute('href');
+                            if (h && /^https?:\/\//.test(h)) {
+                                node.removeAttribute('target');
+                                _sa.call(node, 'href', OPEN + h.replace('://', '/'));
+                            }
+                        }
+                        if (node.querySelectorAll) _rewriteAnchors(node);
+                    });
+                });
+            }).observe(document.documentElement, { childList: true, subtree: true });
+
+            // 标记已安装 hooks, 供 Python 端检测
+            window.__idvCdnProxyActive = true;
+        })();
+    </script>
+
 
     <!-- 资源优先从 s4.zstatic.net 加载，失败回退到 cloudflare -->
     <script>
@@ -39,9 +159,12 @@
                     const link = document.createElement('link');
                     link.rel = 'stylesheet';
                     link.href = item.href;
-                    if (item.integrity) link.integrity = item.integrity;
-                    link.crossOrigin = 'anonymous';
-                    link.referrerPolicy = 'no-referrer';
+                    // idvlogin scheme 通过 CDN 代理加载, 不需要 SRI/CORS
+                    if (!window.__idvCdnProxyActive) {
+                        if (item.integrity) link.integrity = item.integrity;
+                        link.crossOrigin = 'anonymous';
+                        link.referrerPolicy = 'no-referrer';
+                    }
                     link.onload = () => resolve({ ok: true });
                     link.onerror = () => resolve({ ok: false });
                     document.head.appendChild(link);
@@ -52,9 +175,12 @@
                 return new Promise((resolve) => {
                     const s = document.createElement('script');
                     s.src = item.src;
-                    if (item.integrity) s.integrity = item.integrity;
-                    s.crossOrigin = 'anonymous';
-                    s.referrerPolicy = 'no-referrer';
+                    // idvlogin scheme 通过 CDN 代理加载, 不需要 SRI/CORS
+                    if (!window.__idvCdnProxyActive) {
+                        if (item.integrity) s.integrity = item.integrity;
+                        s.crossOrigin = 'anonymous';
+                        s.referrerPolicy = 'no-referrer';
+                    }
                     // 保证按顺序执行
                     s.async = false;
                     s.onload = () => resolve({ ok: true });
@@ -449,10 +575,18 @@
         <div class="container">
             <h1 class="fw-bold fs-3">渠道服账号管理系统</h1>
             <p class="lead fs-6 mb-0">轻松管理您的游戏账号和登录信息</p>
-            <p class="small" >
-                <a style="color: bisque;" href="https://docs.qq.com/form/page/DTk1LY0ZuZ1h5TmpZ" target="_blank"
-                    class="text-decoration-none">🖊点此参与新版本功能投票</a>
-            </p>
+            <div class="small" id="voterThankYou">
+                <span style="color: bisque;">感谢以下朋友在5.27-5.30日之间为我投票：</span>
+                <span id="voterNames" style="color: #ffd700;"></span>
+                <small class="d-block" style="color: #adb5bd;">每次刷新页面随机展示4位</small>
+            </div>
+            <script>
+                (function() {
+                    var names = ["西西兰","风雪归夜","弥生","北","絵","柚话说咩","宿伞梦男","莫奈","夏煜文","流星Light","加油","忆凯ovo"];
+                    var shuffled = names.slice().sort(function() { return Math.random() - 0.5; });
+                    document.getElementById('voterNames').textContent = shuffled.slice(0, 4).join('、');
+                })();
+            </script>
         </div>
     </div>
 
@@ -463,23 +597,7 @@
                 <span><i class="bi bi-gear me-2"></i>工具设置</span>
             </div>
             <div class="card-body">
-                <div class="row">
-                    <div class="col-md-6">
-                        <div class="d-flex align-items-center justify-content-between">
-                            <div>
-                                <strong>开启HTTPDNS屏蔽</strong>
-                                <small class="d-block text-muted">屏蔽HTTPDNS服务以确保拦截生效，但是可能导致部分游戏联网失败</small>
-                            </div>
-                            <div class="form-check form-switch">
-                                <input class="form-check-input" type="checkbox" id="httpdnsToggle"
-                                    onchange="toggleHttpDnsBlocking()">
-                                <label class="form-check-label" for="httpdnsToggle"></label>
-                            </div>
-                        </div>
-                        <div id="httpdnsStatus" class="mt-2">
-                            <small class="text-muted">状态：<span id="httpdnsStatusText">加载中...</span></small>
-                        </div>
-                    </div>
+                <div class="row g-3">
                     <div class="col-md-6">
                         <div class="d-flex align-items-center justify-content-between">
                             <div>
@@ -489,6 +607,19 @@
                             <button onclick="exportLogs()" class="btn btn-outline-info">
                                 <i class="bi bi-download me-1"></i>导出日志
                             </button>
+                        </div>
+                    </div>
+                    <div class="col-md-6">
+                        <div class="d-flex align-items-center justify-content-between">
+                            <div>
+                                <strong>代理模式</strong>
+                                <small class="d-block text-muted">选择全局代理或仅游戏进程代理</small>
+                            </div>
+                            <select id="proxyModeSelect" class="form-select w-auto" onchange="setProxyMode(this.value)">
+                                <option value="global">全局模式</option>
+                                <option value="process">进程模式</option>
+                                <option value="compat">兼容模式</option>
+                            </select>
                         </div>
                     </div>
                 </div>
@@ -514,8 +645,11 @@
         <div class="card mb-4">
             <div class="card-header d-flex justify-content-between align-items-center">
                 <span><i class="bi bi-rocket-takeoff me-2"></i>游戏启动器</span>
+                <button class="btn btn-sm btn-outline-secondary" id="launcherToggleBtn" onclick="toggleLauncherPanel()">
+                    <i class="bi bi-chevron-down me-1"></i>收起
+                </button>
             </div>
-            <div class="card-body launcher-card-body">
+            <div class="card-body launcher-card-body" id="launcherCardBody">
                 <div id="launcherMainImage" class="launcher-bg"></div>
                 <div class="row g-3 align-items-center launcher-content">
                     <div class="col-md-3 text-center">
@@ -648,7 +782,42 @@
                                     <i class="bi bi-play-fill me-1"></i>立即启动游戏
                                 </button>
                             </div>
+                            <button onclick="createGameShortcut()" class="btn btn-outline-secondary w-100 mt-2">
+                                <i class="bi bi-link-45deg me-1"></i>创建桌面快捷方式（通过工具启动游戏）
+                            </button>
                         </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 扫码记录设置 -->
+        <div class="card mt-4" id="scanRecordCard" style="display:none">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-qr-code-scan me-2"></i>扫码记录设置<a href="https://docs.snakekiss.com/latest#/index/remember" target="_blank" class="ms-2 text-decoration-none" title="查看帮助文档"><i class="bi bi-question-circle"></i></a></span>
+                <button class="btn btn-sm btn-outline-secondary" id="scanRecordToggleBtn" onclick="toggleScanRecordPanel()">
+                    <i class="bi bi-chevron-down me-1"></i>收起
+                </button>
+            </div>
+            <div class="card-body" id="scanRecordCardBody">
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <button id="scanRecordBtn" onclick="toggleScanRecord()"
+                            class="btn btn-outline-primary mb-2 w-100">
+                            <i class="bi bi-save me-1"></i>扫码记录渠道服账号：加载中...
+                        </button>
+                        <small class="text-muted d-block">
+                            开启后，扫码登录渠道服时会自动记录账号信息到本地，方便下次一键登录。
+                        </small>
+                    </div>
+                    <div class="col-md-6">
+                        <button id="nativeSaveBtn" onclick="toggleNativeSave()"
+                            class="btn btn-outline-primary mb-2 w-100" disabled>
+                            <i class="bi bi-shield-check me-1"></i>原生渠道服保存：加载中...
+                        </button>
+                        <small class="text-muted d-block" id="nativeSaveHint">
+                            启用后，所有渠道的账号记录将使用原生保存方式。可能导致原本在渠道服管理界面的非手动登录渠道的记录时间缩短至3天。
+                        </small>
                     </div>
                 </div>
             </div>
@@ -774,11 +943,11 @@
         <footer class="mt-4 text-center text-muted">
             <p class="small">IDV-LOGIN渠道服账号管理界面 &copy; 2025</p>
             <p class="small">
-                <a href="https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3" target="_blank"
+                <a href="https://docs.snakekiss.com/latest#/index" target="_blank"
                     class="text-decoration-none">官方教程</a>
             </p>
             <p class="small">
-                <a href="https://www.yuque.com/keygen/kg2r5k/xl9zosrwviyc54nu" target="_blank"
+                <a href="https://docs.snakekiss.com/latest#/faq" target="_blank"
                     class="text-decoration-none">出现问题？</a>
             </p>
 
@@ -906,10 +1075,60 @@
 
         function switchChannel(uuid) {
             game_id = getQueryVariable("game_id");
+            
+            // 显示加载提示
+            swal({
+                title: "正在切换账号",
+                text: "请稍候...",
+                icon: "info",
+                buttons: false,
+                closeOnClickOutside: false,
+                closeOnEsc: false,
+            });
+            
             fetch(`/_idv-login/switch?uuid=${uuid}&game_id=${game_id}`)
                 .then(response => response.json())
                 .then(data => {
-                    if (data.current == uuid) {
+                    if (data.status === 'pending' && data.task_id) {
+                        // 异步模式：轮询状态直到完成
+                        const taskId = data.task_id;
+                        function pollSwitchStatus() {
+                            fetch(`/_idv-login/switch-status?task_id=${taskId}`)
+                                .then(r => r.json())
+                                .then(status => {
+                                    if (status.status === 'done') {
+                                        swal.close();
+                                        if (status.result && status.result !== false) {
+                                            swal({
+                                                title: "模拟登录成功",
+                                                icon: "success",
+                                                button: "确定",
+                                            });
+                                            location.reload();
+                                        } else {
+                                            swal({
+                                                title: "登录失败",
+                                                text: "请重试或检查账号状态",
+                                                icon: "error",
+                                                button: "确定",
+                                            });
+                                        }
+                                    } else {
+                                        // 继续轮询
+                                        setTimeout(pollSwitchStatus, 500);
+                                    }
+                                })
+                                .catch(() => {
+                                    swal({
+                                        title: "检查状态失败",
+                                        icon: "error",
+                                        button: "确定",
+                                    });
+                                });
+                        }
+                        pollSwitchStatus();
+                    } else if (data.current == uuid) {
+                        swal.close();
                         swal({
                             title: "模拟登录成功",
                             icon: "success",
@@ -917,12 +1136,21 @@
                         });
                         location.reload();
                     } else {
+                        swal.close();
                         swal({
                             title: "登录失败",
                             icon: "error",
                             button: "确定",
                         });
                     }
+                })
+                .catch(() => {
+                    swal.close();
+                    swal({
+                        title: "请求失败",
+                        icon: "error",
+                        button: "确定",
+                    });
                 });
         }
         function defaultChannel(uuid) {
@@ -1085,14 +1313,14 @@
                         const has_ask_for_jump_20260205 = localStorage.getItem('has_ask_for_jump_20260205');
                         if (!currentGameId && data.games.length === 0 && !has_ask_for_jump_20260205) {
                             swal({
-                                title: "游戏ID为空",
+                                title: "游戏ID为空，您可能从未记录过渠道服账号",
                                 text: "您是否要前往安装第五人格新引擎？",
                                 icon: "info",
                                 buttons: ["取消", "跳转"],
                             }).then((willJump) => {
                                 if (willJump) {
                                     localStorage.setItem('has_ask_for_jump_20260205', 'true');
-                                    window.location.href = 'https://localhost/_idv-login/index?game_id=aecfrt3rmaaaaajl-g-h55';
+                                    window.location.href = '/_idv-login/index?game_id=aecfrt3rmaaaaajl-g-h55';
                                 }
                             });
                         }
@@ -1131,13 +1359,17 @@
                 });
         }
 
-        // 自动启动相关函数
+        let _hasIndependentPathConfig = false;
+
         function loadAutoStartSettings() {
             const game_id = getQueryVariable("game_id");
             fetch(`/_idv-login/get-game-auto-start?game_id=${game_id}`)
                 .then(response => response.json())
                 .then(data => {
                     if (data.success) {
+                        if (data.independent_path_config) {
+                            _hasIndependentPathConfig = true;
+                        }
                         updateAutoStartUI(data.enabled, data.path);
                     } else {
                         swal({
@@ -1167,49 +1399,105 @@
                 pathElement.title = '';
             }
 
-            setBtn.disabled = enabled;
-            disableBtn.disabled = !enabled;
+            if (_hasIndependentPathConfig) {
+                // 新逻辑交互：
+                // 无论是否已开启自启，都能重新选择路径
+                setBtn.disabled = false;
+                setBtn.innerHTML = '<i class="bi bi-folder2-open me-1"></i>配置游戏路径';
+                setBtn.onclick = () => setAutoStart(true, "path_only");
+
+                // 根据当前状态切换为“启用”或“禁用”动作，并不再受路径是否设置的强制约束(但如果没路径且开启则服务端也会拒绝或默认失败)
+                if (enabled) {
+                    disableBtn.innerHTML = '<i class="bi bi-dash-circle me-1"></i>禁用自启';
+                    disableBtn.className = 'btn btn-outline-danger';
+                    disableBtn.onclick = () => setAutoStart(false, "status_only");
+                    disableBtn.disabled = false;
+                } else {
+                    disableBtn.innerHTML = '<i class="bi bi-play-circle me-1"></i>启动自启';
+                    disableBtn.className = 'btn btn-outline-success';
+                    disableBtn.onclick = () => {
+                        if (!path) setAutoStart(true, "path_only");
+                        else setAutoStart(true, "status_only");
+                    };
+                    disableBtn.disabled = false;
+                }
+            } else {
+                // 原逻辑保持不变：
+                setBtn.disabled = enabled;
+                disableBtn.disabled = !enabled;
+            }
             startBtn.disabled =  !path;
         }
 
-        function setAutoStart(enabled) {
+        function setAutoStart(enabled, update_mode = "") {
             const game_id = getQueryVariable("game_id");
-            fetch(`/_idv-login/set-game-auto-start?game_id=${game_id}&enabled=${enabled}`)
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        updateAutoStartUI(data.enabled, data.path);
-                        if (enabled) {
-                            if (data.path) {
-                                swal({
-                                    title: "设置成功",
-                                    text: "已成功设置游戏自动启动",
-                                    icon: "success",
-                                    button: "确定",
-                                });
-                            } else {
-                                swal({
-                                    title: "设置已取消",
-                                    text: "取消了游戏路径选择，未启用自动启动",
-                                    icon: "info",
-                                    button: "确定",
-                                });
-                            }
+            let url = `/_idv-login/set-game-auto-start?game_id=${game_id}&enabled=${enabled}`;
+            if (update_mode) url += `&update_mode=${update_mode}`;
+            
+            function handleResult(data) {
+                if (data.success) {
+                    updateAutoStartUI(data.enabled, data.path);
+                    if (update_mode === "status_only") {
+                        swal({
+                            title: data.enabled ? "已启用自启" : "已禁用自启",
+                            text: "游戏自动启动状态已更新",
+                            icon: "success",
+                            button: "确定",
+                        });
+                    } else if (enabled) {
+                        if (data.path) {
+                            swal({
+                                title: "设置成功",
+                                text: "已成功设置游戏自动启动",
+                                icon: "success",
+                                button: "确定",
+                            });
                         } else {
                             swal({
-                                title: "已禁用",
-                                text: "已禁用游戏自动启动功能",
+                                title: "设置已取消",
+                                text: "取消了游戏路径选择，未启用自动启动",
                                 icon: "info",
                                 button: "确定",
                             });
                         }
                     } else {
                         swal({
-                            title: "设置失败",
-                            text: data.error || '未知错误',
-                            icon: "error",
+                            title: "已禁用",
+                            text: "已禁用游戏自动启动功能",
+                            icon: "info",
                             button: "确定",
                         });
+                    }
+                } else if (data.cancelled) {
+                    // 用户取消文件选择，静默处理
+                } else {
+                    swal({
+                        title: "设置失败",
+                        text: data.error || '未知错误',
+                        icon: "error",
+                        button: "确定",
+                    });
+                }
+            }
+
+            fetch(url)
+                .then(response => response.json())
+                .then(data => {
+                    if (data.status === 'pending' && data.task_id) {
+                        function pollStatus() {
+                            fetch(`/_idv-login/import-status?task_id=${data.task_id}`)
+                                .then(r => r.json())
+                                .then(s => {
+                                    if (s.status === 'done') {
+                                        handleResult(s);
+                                    } else {
+                                        setTimeout(pollStatus, 1000);
+                                    }
+                                }).catch(() => setTimeout(pollStatus, 2000));
+                        }
+                        pollStatus();
+                    } else {
+                        handleResult(data);
                     }
                 });
         }
@@ -1284,6 +1572,24 @@
                     throw err;
                 }
                 return response.json();
+            }).then(data => {
+                if (data.status === 'pending' && data.task_id) {
+                    return new Promise((resolve, reject) => {
+                        function poll() {
+                            fetch(`/_idv-login/import-status?task_id=${data.task_id}`)
+                                .then(r => r.json())
+                                .then(s => {
+                                    if (s.status === 'done') {
+                                        resolve(s);
+                                    } else {
+                                        setTimeout(poll, 1000);
+                                    }
+                                }).catch(() => setTimeout(poll, 2000));
+                        }
+                        poll();
+                    });
+                }
+                return data;
             });
         }
 
@@ -1824,6 +2130,39 @@
             }, 1000);
         }
 
+        // ── 通用面板折叠 ──
+        function _makePanelCollapsible(storageKey, bodyId, btnId, defaultCollapsed, onApply) {
+            function isCollapsed() {
+                var val = localStorage.getItem(storageKey);
+                if (val === null) return defaultCollapsed;
+                return val === '1';
+            }
+            function setCollapsed(c) {
+                localStorage.setItem(storageKey, c ? '1' : '0');
+            }
+            function apply() {
+                var collapsed = isCollapsed();
+                var bodyEl = document.getElementById(bodyId);
+                var btnEl = document.getElementById(btnId);
+                if (bodyEl) bodyEl.style.display = collapsed ? 'none' : '';
+                if (btnEl) btnEl.innerHTML = collapsed
+                    ? '<i class="bi bi-chevron-right me-1"></i>展开'
+                    : '<i class="bi bi-chevron-down me-1"></i>收起';
+                if (onApply) onApply(collapsed);
+            }
+            function toggle() { setCollapsed(!isCollapsed()); apply(); }
+            return { apply: apply, toggle: toggle };
+        }
+
+        var _launcherPanel = _makePanelCollapsible('launcherCollapsed', 'launcherCardBody', 'launcherToggleBtn', false);
+        var _scanRecordPanel = _makePanelCollapsible('scanRecordCollapsed', 'scanRecordCardBody', 'scanRecordToggleBtn', false);
+        var _cloudSyncPanel = _makePanelCollapsible('cloudSyncPanelCollapsed', 'cloudSyncCardBody', 'cloudSyncToggleBtn', true, function() {
+            applyCloudSyncCardAvailability();
+        });
+
+        function toggleLauncherPanel() { _launcherPanel.toggle(); }
+        function toggleScanRecordPanel() { _scanRecordPanel.toggle(); }
+
         function _getCloudSyncPanelCollapsed() {
             const val = localStorage.getItem('cloudSyncPanelCollapsed');
             if (val === null) {
@@ -1837,24 +2176,11 @@
         }
 
         function applyCloudSyncPanelState() {
-            const collapsed = _getCloudSyncPanelCollapsed();
-            const bodyEl = document.getElementById('cloudSyncCardBody');
-            const btnEl = document.getElementById('cloudSyncToggleBtn');
-            if (bodyEl) {
-                bodyEl.style.display = collapsed ? 'none' : 'block';
-            }
-            if (btnEl) {
-                btnEl.innerHTML = collapsed
-                    ? '<i class="bi bi-chevron-right me-1"></i>展开'
-                    : '<i class="bi bi-chevron-down me-1"></i>收起';
-            }
-            applyCloudSyncCardAvailability();
+            _cloudSyncPanel.apply();
         }
 
         function toggleCloudSyncPanel() {
-            const collapsed = _getCloudSyncPanelCollapsed();
-            _setCloudSyncPanelCollapsed(!collapsed);
-            applyCloudSyncPanelState();
+            _cloudSyncPanel.toggle();
         }
 
         function _evaluateMasterKeyStrength(masterKey) {
@@ -1893,6 +2219,9 @@
                 .then(data => {
                     if (!data.success) return;
                     const settings = data.settings || {};
+                    if (settings.consent_ack) {
+                        _setCloudSyncPolicyAcked(true);
+                    }
                     document.getElementById('cloudSyncMasterKey').value = settings.saved_master_key || '';
                     document.getElementById('cloudSyncRememberLevel').value = settings.remember_level || 'none';
                     document.getElementById('cloudSyncDirection').value = settings.sync_direction || 'bidirectional';
@@ -2069,15 +2398,17 @@
                 masterKeyInput.addEventListener('input', updateCloudSyncMasterKeyStrength);
             }
             applyCloudSyncPanelState();
+            _launcherPanel.apply();
+            _scanRecordPanel.apply();
 
             // 启动工具状态检查
             startStatusCheck();
 
+            // 加载代理模式设置
+            loadProxyMode();
+
             // 首先加载游戏列表
             loadGameList();
-
-            // 加载HTTPDNS屏蔽状态
-            loadHttpDnsStatus();
 
             // 如果有game_id，加载该游戏的账号和设置
             if (game_id) {
@@ -2204,6 +2535,7 @@
                 loadAutoStartSettings();
                 loadCloudSyncSettings();
                 loadLauncherStatus();
+                loadScanRecordSettings();
                 import_from_fever_now = getQueryVariable("import_from_fever_now");
                 if (import_from_fever_now!="") {
                     // 触发导入操作
@@ -2246,113 +2578,261 @@
                     }
                 });
         }
-        function exportLogs() {
-            const downloadLink = document.createElement('a');
-            downloadLink.href = '/_idv-login/export-logs';
-            downloadLink.style.display = 'none';
-            document.body.appendChild(downloadLink);
 
-            // 监听下载完成
-            downloadLink.addEventListener('click', function () {
-                setTimeout(() => {
-                    swal({
-                        title: "日志导出成功",
-                        text: "调试日志文件已开始下载。其中包含操作系统、计算机、IP、已安装应用列表、进程、代理状态等诊断信息，分享前请注意个人隐私。",
-                        icon: "success",
-                        button: "确定",
-                    });
-                    document.body.removeChild(downloadLink);
-                }, 1000);
-            });
-
-            // 触发下载
-            downloadLink.click();
+        // ── 扫码记录设置 ──
+        function loadScanRecordSettings() {
+            fetch('/_idv-login/scan-record-setting')
+                .then(function (r) {
+                    if (r.status === 404) { return null; }
+                    return r.json();
+                })
+                .then(function (data) {
+                    if (!data) return;
+                    document.getElementById('scanRecordCard').style.display = '';
+                    updateScanRecordButton(data.enabled);
+                    loadNativeSaveSetting(data.enabled);
+                })
+                .catch(function () {});
         }
 
-        // HTTPDNS屏蔽功能相关函数
-        function loadHttpDnsStatus() {
-            fetch('/_idv-login/get-httpdns-status')
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        const toggle = document.getElementById('httpdnsToggle');
-                        const statusText = document.getElementById('httpdnsStatusText');
+        function updateScanRecordButton(enabled) {
+            var btn = document.getElementById('scanRecordBtn');
+            if (enabled) {
+                btn.innerHTML = '<i class="bi bi-save me-1"></i>扫码记录渠道服账号：开启';
+                btn.className = 'btn btn-success mb-2 w-100';
+            } else {
+                btn.innerHTML = '<i class="bi bi-save me-1"></i>扫码记录渠道服账号：关闭';
+                btn.className = 'btn btn-outline-secondary mb-2 w-100';
+            }
+        }
 
-                        toggle.checked = data.enabled;
-                        statusText.textContent = data.enabled ? '已启用' : '已禁用';
-                        statusText.className = data.enabled ? 'text-success' : 'text-warning';
-                    } else {
-                        document.getElementById('httpdnsStatusText').textContent = '获取状态失败，请更新工具到最新版本';
-                        document.getElementById('httpdnsStatusText').className = 'text-danger';
-                    }
+        function toggleScanRecord() {
+            fetch('/_idv-login/scan-record-setting')
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    var newState = !data.enabled;
+                    return fetch('/_idv-login/scan-record-setting', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ enabled: newState })
+                    });
                 })
-                .catch(error => {
-                    console.error('获取HTTPDNS状态失败:', error);
-                    document.getElementById('httpdnsStatusText').textContent = '获取状态失败';
-                    document.getElementById('httpdnsStatusText').className = 'text-danger';
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        updateScanRecordButton(data.enabled);
+                        updateNativeSaveButton(data.native_save_enabled, data.enabled);
+                        swal({
+                            title: data.enabled ? "扫码记录已开启" : "扫码记录已关闭",
+                            text: data.enabled
+                                ? "扫码登录渠道服时将自动记录账号"
+                                : "已关闭扫码记录功能，新扫码不再自动记录账号",
+                            icon: "success",
+                            button: "确定",
+                        });
+                    }
                 });
         }
 
-        function toggleHttpDnsBlocking() {
-            const toggle = document.getElementById('httpdnsToggle');
-            const statusText = document.getElementById('httpdnsStatusText');
+        function loadNativeSaveSetting(scanRecordEnabled) {
+            fetch('/_idv-login/native-save-setting')
+                .then(function (r) {
+                    if (r.status === 404) { return null; }
+                    return r.json();
+                })
+                .then(function (data) {
+                    if (!data) return;
+                    updateNativeSaveButton(data.enabled, scanRecordEnabled);
+                })
+                .catch(function () {});
+        }
 
-            // 显示切换中状态
-            statusText.textContent = '切换中...';
-            statusText.className = 'text-info';
+        function updateNativeSaveButton(enabled, scanRecordEnabled) {
+            var btn = document.getElementById('nativeSaveBtn');
+            btn.disabled = !scanRecordEnabled;
+            if (!scanRecordEnabled) {
+                btn.innerHTML = '<i class="bi bi-shield-check me-1"></i>原生渠道服保存：需先开启扫码记录';
+                btn.className = 'btn btn-outline-secondary mb-2 w-100';
+                return;
+            }
+            if (enabled) {
+                btn.innerHTML = '<i class="bi bi-shield-check me-1"></i>原生渠道服保存：开启';
+                btn.className = 'btn btn-warning mb-2 w-100';
+            } else {
+                btn.innerHTML = '<i class="bi bi-shield-check me-1"></i>原生渠道服保存：关闭';
+                btn.className = 'btn btn-outline-secondary mb-2 w-100';
+            }
+        }
 
-            fetch('/_idv-login/toggle-httpdns-blocking', {
-                method: 'POST'
-            })
-                .then(response => response.json())
-                .then(data => {
-                    if (data.success) {
-                        // 更新状态显示
-                        statusText.textContent = data.enabled ? '已启用' : '已禁用';
-                        statusText.className = data.enabled ? 'text-success' : 'text-warning';
-
-                        // 显示操作结果
-                        let message = data.enabled ?
-                            'HTTPDNS屏蔽已启用，游戏的HTTPDNS服务将被屏蔽' :
-                            'HTTPDNS屏蔽已禁用';
-
-                        if (!data.enabled && data.unblock_result) {
-                            message += '\n防火墙规则解除结果：' + data.unblock_result;
-                        }
-
+        function toggleNativeSave() {
+            fetch('/_idv-login/native-save-setting')
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    var newState = !data.enabled;
+                    if (newState) {
                         swal({
-                            title: data.enabled ? "HTTPDNS屏蔽已启用" : "HTTPDNS屏蔽已禁用",
-                            text: message + (data.warning ? '\n\n⚠️ ' + data.warning : ''),
+                            title: "确认开启原生渠道服保存？",
+                            text: "启用后，可能导致原本在渠道服管理界面的非手动登录渠道的记录时间缩短至3天。",
+                            icon: "warning",
+                            buttons: ["取消", "确认开启"],
+                            dangerMode: true,
+                        }).then(function (confirmed) {
+                            if (confirmed) {
+                                doSetNativeSave(true);
+                            }
+                        });
+                    } else {
+                        doSetNativeSave(false);
+                    }
+                });
+        }
+
+        function doSetNativeSave(enabled) {
+            fetch('/_idv-login/native-save-setting', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled: enabled })
+            })
+            .then(function (r) { return r.json(); })
+            .then(function (data) {
+                if (data.success) {
+                    var scanRecordEnabled = document.getElementById('scanRecordBtn')
+                        .className.indexOf('btn-success') !== -1;
+                    updateNativeSaveButton(data.enabled, scanRecordEnabled);
+                    swal({
+                        title: data.enabled ? "原生保存已开启" : "原生保存已关闭",
+                        text: data.enabled
+                            ? "所有渠道的账号记录将使用原生保存（时长3天或更久）"
+                            : "仅部分渠道使用原生保存（时长1个月或更久）",
+                        icon: "success",
+                        button: "确定",
+                    });
+                } else {
+                    swal("操作失败", data.error || "未知错误", "error");
+                }
+            });
+        }
+
+        function exportLogs() {
+            fetch('/_idv-login/export-logs')
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        swal({
+                            title: "日志导出成功",
+                            text: "调试日志文件已保存至:\n" + data.path + "\n\n文件所在文件夹已打开。其中包含操作系统、计算机、IP、已安装应用列表、进程、代理状态等诊断信息，分享前请注意个人隐私。",
                             icon: "success",
                             button: "确定",
                         });
                     } else {
-                        // 操作失败，恢复开关状态
-                        toggle.checked = !toggle.checked;
-                        statusText.textContent = '切换失败，请更新工具到最新版本并检查日志';
-                        statusText.className = 'text-danger';
-
-                        swal({
-                            title: "操作失败",
-                            text: data.message || "切换HTTPDNS屏蔽状态失败，请更新工具到最新版本并检查日志",
-                            icon: "error",
-                            button: "确定",
-                        });
+                        swal("日志导出失败", data.error || "未知错误", "error");
                     }
                 })
-                .catch(error => {
-                    console.error('切换HTTPDNS屏蔽失败:', error);
-                    // 操作失败，恢复开关状态
-                    toggle.checked = !toggle.checked;
-                    statusText.textContent = '切换失败';
-                    statusText.className = 'text-danger';
+                .catch(function (e) {
+                    swal("日志导出失败", String(e), "error");
+                });
+        }
 
+        // 代理模式相关功能
+        var _currentProxyMode = 'global'; // 前端缓存当前模式
+
+        function loadProxyMode() {
+            fetch('/_idv-login/proxy-mode')
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        _currentProxyMode = data.mode;
+                        document.getElementById('proxyModeSelect').value = data.mode;
+                    }
+                })
+                .catch(function (e) {
+                    console.error('加载代理模式失败:', e);
+                });
+        }
+
+        function setProxyMode(mode) {
+            // 切换到进程模式时，检查当前游戏是否设置了自启路径
+            if (mode === 'process') {
+                var pathEl = document.getElementById('autoStartPath');
+                var hasPath = pathEl && pathEl.textContent && pathEl.textContent !== '未设置';
+                if (!hasPath) {
                     swal({
-                        title: "网络错误",
-                        text: "无法连接到服务器，请检查网络连接",
-                        icon: "error",
-                        button: "确定",
+                        title: "当前游戏未设置自启路径",
+                        text: "进程模式需要通过桌面快捷方式启动游戏，建议先设置游戏路径。\n\n是否仍然切换到进程模式？",
+                        icon: "warning",
+                        buttons: ["取消", "继续切换"],
+                    }).then(function (willSwitch) {
+                        if (willSwitch) {
+                            _doSetProxyMode(mode);
+                        } else {
+                            document.getElementById('proxyModeSelect').value = _currentProxyMode;
+                        }
                     });
+                    return;
+                }
+            }
+            _doSetProxyMode(mode);
+        }
+
+        function _doSetProxyMode(mode) {
+            var oldMode = _currentProxyMode;
+            fetch('/_idv-login/set-proxy-mode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode: mode })
+            })
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        _currentProxyMode = mode;
+                        var modeNames = { 'global': '全局模式', 'process': '进程模式', 'compat': '兼容模式' };
+                        var msg = "切换成功，请先重启工具再重启游戏即可生效！";
+                        if (oldMode === 'global') {
+                            msg += "\n\n提示：您刚从全局模式切换到其他模式，如果您其他软件在重启工具后联网仍存在问题，请重启您的电脑。";
+                        }
+                        swal({
+                            title: "已切换为" + modeNames[mode],
+                            text: msg,
+                            icon: "success",
+                            button: "确定",
+                        });
+                    } else {
+                        swal("切换失败", data.error || "未知错误", "error");
+                        loadProxyMode(); // 恢复原值
+                    }
+                })
+                .catch(function (e) {
+                    swal("切换失败", String(e), "error");
+                    loadProxyMode();
+                });
+        }
+
+        function createGameShortcut() {
+            var gameId = document.getElementById('gameSelect').value;
+            if (!gameId) {
+                swal("请先选择游戏", "", "warning");
+                return;
+            }
+            fetch('/_idv-login/create-game-shortcut', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ game_id: gameId })
+            })
+                .then(function (r) { return r.json(); })
+                .then(function (data) {
+                    if (data.success) {
+                        swal({
+                            title: "快捷方式创建成功",
+                            text: "已在桌面创建游戏启动快捷方式。\n\n使用此快捷方式启动游戏，将自动通过工具代理网络。",
+                            icon: "success",
+                            button: "确定",
+                        });
+                    } else {
+                        swal("创建失败", data.error || "未知错误", "error");
+                    }
+                })
+                .catch(function (e) {
+                    swal("创建失败", String(e), "error");
                 });
         }
 
@@ -2360,8 +2840,8 @@
         let statusCheckInterval = null;
         let disconnectedCount = 0;
         let overlayDismissed = false;  // 标记用户是否已手动关闭遮罩
-        const FAQ_URL = 'https://www.yuque.com/keygen/kg2r5k/xl9zosrwviyc54nu';
-        const CHANNEL_HELP_URL = 'https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3#WD82D';
+        const FAQ_URL = 'https://docs.snakekiss.com/latest#/faq';
+        const CHANNEL_HELP_URL = 'https://docs.snakekiss.com/latest#/index/channel';
 
         function handleChannelSelectChange(selectedChannel) {
             if (selectedChannel !== '__channel_help__') {
@@ -2478,7 +2958,8 @@
             }
 
             let qrPollTimer = null;
-            const isWechatMyApp = selectedChannel === 'myapp';
+            let switchedToWebLogin = false;
+            const isQrChannel = selectedChannel === 'myapp' || selectedChannel === 'bilibili_sdk' || selectedChannel === 'honor_sdk';
 
             function showLegacyManualLoadingSwal() {
                 swal({
@@ -2498,37 +2979,88 @@
             }
 
             function startQrcodePolling() {
+                const isBilibili = selectedChannel === 'bilibili_sdk';
+                const isHonor = selectedChannel === 'honor_sdk';
+                const channelLabel = isBilibili ? '哔哩哔哩' : isHonor ? '荣耀账号' : '微信';
+
                 const content = document.createElement('div');
                 content.innerHTML = `
                     <div style="text-align:center;">
-                        <div id="wechat-qrcode-status" style="margin-bottom:10px;color:#6c757d;">正在获取二维码...</div>
-                        <img id="wechat-qrcode-img" alt="微信二维码" style="max-width:260px;width:100%;height:auto;border:1px solid #e9ecef;border-radius:8px;display:none;margin:0 auto;" />
-                        <div style="margin-top:8px;font-size:12px;color:#6c757d;">请使用微信扫码完成应用宝登录</div>
+                        <div id="channel-qrcode-status" style="margin-bottom:10px;color:#6c757d;">正在获取二维码...</div>
+                        <img id="channel-qrcode-img" alt="${channelLabel}二维码" style="max-width:260px;width:100%;height:auto;border:1px solid #e9ecef;border-radius:8px;display:none;margin:0 auto;" />
+                        ${(isBilibili || isHonor)
+                            ? '<div style="margin-top:10px;"><a href="#" id="bili-web-login-link" style="font-size:12px;color:#00a1d6;">使用账号密码登录或手机号登录 →</a></div>'
+                            : '<div style="margin-top:8px;font-size:12px;color:#6c757d;">请使用微信扫码完成应用宝登录</div>'}
                     </div>
                 `;
 
                 swal({
-                    title: "微信扫码登录",
+                    title: `${channelLabel}扫码登录`,
                     content,
                     buttons: false,
                     closeOnClickOutside: false,
                     closeOnEsc: false,
                 });
 
+                // B站：点击"账号密码登录"→ 取消 QR 轮询 → 发起网页登录
+                if (isBilibili || isHonor) {
+                    const link = document.getElementById('bili-web-login-link');
+                    if (link) {
+                        link.addEventListener('click', (e) => {
+                            e.preventDefault();
+                            switchedToWebLogin = true;
+                            stopQrcodePolling();
+                            // 1) 先取消原二维码任务，再发起网页登录。
+                            const cancellation = fetch('/_idv-login/cancel-qr').catch(() => {});
+                            // 2) 显示加载弹窗
+                            showLegacyManualLoadingSwal();
+                            // 3) 发起新的网页登录导入
+                            cancellation.then(() => fetch(`/_idv-login/import?channel=${selectedChannel}&game_id=${game_id}&login_method=web`))
+                                .then(r => r.json())
+                                .then(data => {
+                                    if (data.status === 'pending' && data.task_id) {
+                                        function pollWebLogin() {
+                                            fetch(`/_idv-login/import-status?task_id=${data.task_id}`)
+                                                .then(r => r.json())
+                                                .then(s => {
+                                                    if (s.status === 'done') {
+                                                        swal.close();
+                                                        if (s.cancelled) {
+                                                            // 用户取消，静默关闭
+                                                        } else if (s.success) {
+                                                            swal("登录成功", `${channelLabel}账号已导入`, "success")
+                                                                .then(() => location.reload());
+                                                        } else {
+                                                            swal("登录失败", "网页登录未完成", "error");
+                                                        }
+                                                    } else {
+                                                        setTimeout(pollWebLogin, 1000);
+                                                    }
+                                                }).catch(() => setTimeout(pollWebLogin, 2000));
+                                        }
+                                        pollWebLogin();
+                                    }
+                                }).catch(() => {});
+                        });
+                    }
+                }
+
+                const qrChannel = selectedChannel;
                 const poll = () => {
-                    fetch(`/_idv-login/qrcode?game_id=${encodeURIComponent(game_id)}&_ts=${Date.now()}`)
+                    fetch(`/_idv-login/qrcode?channel=${qrChannel}&game_id=${encodeURIComponent(game_id)}&_ts=${Date.now()}`)
                         .then(response => response.json())
                         .then(data => {
-                            const statusEl = document.getElementById('wechat-qrcode-status');
-                            const imgEl = document.getElementById('wechat-qrcode-img');
+                            const statusEl = document.getElementById('channel-qrcode-status');
+                            const imgEl = document.getElementById('channel-qrcode-img');
                             if (!statusEl || !imgEl) return;
 
                             const statusMap = {
                                 idle: '等待开始登录...',
                                 loading: '正在获取二维码...',
-                                ready: '请使用微信扫码',
+                                ready: isBilibili ? '请使用哔哩哔哩客户端扫码' : isHonor ? '请使用已登录荣耀账号的手机扫码确认' : '请使用微信扫码',
                                 scanned: '扫码成功，正在校验...',
                                 verified: '登录校验成功，正在完成导入...',
+                                expired: '二维码已过期，请重新登录',
                                 failed: '扫码校验失败，请重试',
                             };
                             statusEl.textContent = statusMap[data.status] || '正在处理...';
@@ -2537,9 +3069,13 @@
                                 imgEl.src = `data:image/png;base64,${data.qrcode_base64}`;
                                 imgEl.style.display = 'block';
                             }
+
+                            if (data.status === 'expired' || data.status === 'failed') {
+                                stopQrcodePolling();
+                            }
                         })
                         .catch(() => {
-                            const statusEl = document.getElementById('wechat-qrcode-status');
+                            const statusEl = document.getElementById('channel-qrcode-status');
                             if (statusEl) {
                                 statusEl.textContent = '二维码获取失败，正在重试...';
                             }
@@ -2550,8 +3086,8 @@
                 qrPollTimer = setInterval(poll, 1000);
             }
 
-            if (isWechatMyApp) {
-                fetch(`/_idv-login/qrcode?game_id=${encodeURIComponent(game_id)}&_ts=${Date.now()}`)
+            if (isQrChannel) {
+                fetch(`/_idv-login/qrcode?channel=${selectedChannel}&game_id=${encodeURIComponent(game_id)}&_ts=${Date.now()}`)
                     .then(response => {
                         if (response.status === 404||response.status === 500) {
                             showLegacyManualLoadingSwal();
@@ -2569,24 +3105,63 @@
             fetch(`/_idv-login/import?channel=${selectedChannel}&game_id=${game_id}`)
                 .then(response => response.json())
                 .then(data => {
-                    stopQrcodePolling();
-                    swal.close();
-                    if (data.success) {
-                        swal({
-                            title: "执行成功",
-                            text: "登录操作已完成",
-                            icon: "success",
-                            button: "确定",
-                        }).then(() => {
-                            location.reload();
-                        });
+                    if (data.status === 'pending' && data.task_id) {
+                        // 异步导入模式：轮询状态直到完成
+                        const taskId = data.task_id;
+                        function pollImportStatus() {
+                            if (switchedToWebLogin) return;
+                            fetch(`/_idv-login/import-status?task_id=${taskId}`)
+                                .then(r => r.json())
+                                .then(status => {
+                                    if (switchedToWebLogin) return;
+                                    if (status.status === 'done') {
+                                        stopQrcodePolling();
+                                        swal.close();
+                                        if (status.cancelled) {
+                                            // 用户取消，静默关闭
+                                        } else if (status.success) {
+                                            swal({
+                                                title: "执行成功",
+                                                text: "登录操作已完成",
+                                                icon: "success",
+                                                button: "确定",
+                                            }).then(() => { location.reload(); });
+                                        } else {
+                                            swal({
+                                                title: "执行失败",
+                                                text: "请检查工具日志获取详细信息",
+                                                icon: "error",
+                                                button: "确定",
+                                            });
+                                        }
+                                    } else {
+                                        setTimeout(pollImportStatus, 500);
+                                    }
+                                })
+                                .catch(() => { setTimeout(pollImportStatus, 1000); });
+                        }
+                        setTimeout(pollImportStatus, 500);
                     } else {
-                        swal({
-                            title: "执行失败",
-                            text: "请检查工具日志获取详细信息",
-                            icon: "error",
-                            button: "确定",
-                        });
+                        // 同步导入模式：立即处理结果
+                        stopQrcodePolling();
+                        swal.close();
+                        if (data.success) {
+                            swal({
+                                title: "执行成功",
+                                text: "登录操作已完成",
+                                icon: "success",
+                                button: "确定",
+                            }).then(() => {
+                                location.reload();
+                            });
+                        } else {
+                            swal({
+                                title: "执行失败",
+                                text: "请检查工具日志获取详细信息",
+                                icon: "error",
+                                button: "确定",
+                            });
+                        }
                     }
                 })
                 .catch(() => {
@@ -2633,7 +3208,7 @@
                                         <input class="form-check-input" type="checkbox" id="wizardPolicyAck">
                                         <label class="form-check-label small" for="wizardPolicyAck">
                                             我已阅读并同意
-                                            <a href="https://www.yuque.com/keygen/kg2r5k/pvb2mdma2zpq442g" target="_blank" class="text-decoration-none">详细说明和隐私政策</a>
+                                            <a href="https://docs.snakekiss.com/latest#/sync" target="_blank" class="text-decoration-none">详细说明和隐私政策</a>
                                         </label>
                                     </div>
                                 </div>

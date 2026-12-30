@@ -18,7 +18,7 @@ from envmgr import genv
 
 
 class WebNote:
-    BASE_URL = "https://api.txttool.cn/netcut/note"
+    BASE_URL = "https://api-webnote.txttool.cn/netcut/note"
     SALT_NOTE_ID = b"idv-login/cloud-sync/note-id/v2"
     SALT_NOTE_PASSWORD = b"idv-login/cloud-sync/note-password/v2"
     ARGON2_TIME_COST = 3
@@ -260,21 +260,6 @@ class CloudSyncManager:
             if self.evaluate_master_key_strength(key)["valid"]:
                 return key
 
-    def save_master_key_txt(self, master_key: str, output_path: str = "") -> str:
-        self.ensure_master_key_valid(master_key)
-        work_dir = genv.get("FP_WORKDIR", os.getcwd())
-        if not output_path:
-            ts = time.strftime("%Y%m%d-%H%M%S", time.localtime())
-            output_path = os.path.join(work_dir, f"idv-login-master-key-{ts}.txt")
-        content = (
-            "IDV Login 云同步主密钥\n"
-            "请妥善保管，泄露将导致云端密文可被解密。\n\n"
-            f"master_key={master_key}\n"
-        )
-        with open(output_path, "w", encoding="utf-8") as file:
-            file.write(content)
-        return output_path
-
     def _derive_aes_key(self, master_key: str) -> bytes:
         self.ensure_master_key_valid(master_key)
         return hash_secret_raw(
@@ -313,7 +298,9 @@ class CloudSyncManager:
             return []
         with open(channels_path, "r", encoding="utf-8") as file:
             data = json.load(file)
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            raise ValueError("本地渠道账号文件的顶层不是 JSON 数组；没有覆盖原文件")
+        return data
 
     @staticmethod
     def _same_game(game_a: str, game_b: str) -> bool:
@@ -460,8 +447,8 @@ class CloudSyncManager:
         channels_path = genv.get("FP_CHANNEL_RECORD", "")
         if not channels_path:
             raise ValueError("渠道账号文件路径不存在")
-        with open(channels_path, "w", encoding="utf-8") as file:
-            json.dump(channels, file)
+        from secure_write import write_json_restricted
+        write_json_restricted(channels_path, channels, atomic_required=True)
 
     def _write_edge_files(self, edge_files: Dict[str, str]):
         work_dir = genv.get("FP_WORKDIR", "")
@@ -469,8 +456,8 @@ class CloudSyncManager:
             if filename not in self.EDGE_FILE_CANDIDATES:
                 continue
             file_path = os.path.join(work_dir, filename)
-            with open(file_path, "wb") as file:
-                file.write(base64.b64decode(content_base64))
+            from secure_write import write_file_restricted
+            write_file_restricted(file_path, base64.b64decode(content_base64))
 
     def _append_access_log(self, logs: List[dict], action: str):
         logs.append(

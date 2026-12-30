@@ -19,11 +19,12 @@ import mimetypes
 import sys
 import base64
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 # 必要 Cookie，从环境变量中读取
 cookies = {}
+api_session = requests.Session()
 pdir_fid = ""
 file_path = ""
 
@@ -45,6 +46,10 @@ headers = {
     "sec-fetch-site": "same-site",
     "user-agent": "Mozilla/5.0 (iPod; U; CPU iPhone OS 3_3 like Mac OS X; an-ES) AppleWebKit/534.37.3 (KHTML, like Gecko) Version/4.0.5 Mobile/8B114 Safari/6534.37.3"
 }
+
+class QuarkUploadError(RuntimeError):
+    """Only fixed stage labels and numeric service codes may enter this message."""
+
 
 def log_step(step, detail=""):
     """日志输出每个步骤"""
@@ -71,8 +76,8 @@ def load_config_from_env():
                             cookies_dict[name] = value
                 cookies = cookies_dict
             log_step("从环境变量加载Cookies成功")
-        except Exception as e:
-            log_step("加载Cookies失败", str(e))
+        except Exception:
+            log_step("加载Cookies失败，请检查配置格式")
             sys.exit(1)
     else:
         log_step("未找到QUARK_COOKIES_B64环境变量")
@@ -84,13 +89,39 @@ def load_config_from_env():
         log_step("未找到QUARK_PDIR_FID环境变量")
         sys.exit(1)
     
-    log_step("配置加载完成", f"pdir_fid: {pdir_fid}")
+    log_step("配置加载完成")
 
 def parse_args():
     """解析命令行参数"""
     parser = argparse.ArgumentParser(description='夸克网盘文件上传工具')
-    parser.add_argument('file_path', help='要上传的文件路径')
-    return parser.parse_args()
+    parser.add_argument('file_path', nargs='?', help='要上传的文件路径')
+    parser.add_argument('--check', action='store_true', help='只读检查凭证和目标目录，不上传文件')
+    args = parser.parse_args()
+    if bool(args.file_path) == args.check:
+        parser.error('请指定上传文件，或单独使用 --check')
+    return args
+
+
+def check_credentials():
+    """只读取目标目录，不输出凭据或目录内容。"""
+    try:
+        response = requests.get(
+            "https://drive-pc.quark.cn/1/clouddrive/file/sort",
+            headers=headers, cookies=cookies,
+            params={"pr": "ucpro", "fr": "pc", "uc_param_str": "",
+                    "pdir_fid": pdir_fid, "_page": 1, "_size": 1},
+            timeout=20, allow_redirects=False,
+        )
+        if response.status_code != 200:
+            log_step("夸克凭证检查失败", f"HTTP {response.status_code}")
+            return False
+        result = response.json()
+        valid = result.get("code") == 0 and isinstance(result.get("data", {}).get("list"), list)
+        log_step("夸克凭证检查通过" if valid else "夸克凭证或目标目录不可用")
+        return valid
+    except Exception:
+        log_step("夸克凭证检查失败，请检查网络或凭证配置")
+        return False
 
 def get_file_hash(file_path):
     """计算文件的MD5和SHA1哈希值"""
@@ -105,7 +136,7 @@ def get_file_hash(file_path):
             sha1.update(data)
     return md5.hexdigest(), sha1.hexdigest()
 
-def make_request(url, method="POST", data=None, extra_headers=None, max_retries=3, retry_backoff=1.0):
+def make_request(url, method="POST", data=None, extra_headers=None, max_retries=5, retry_backoff=2.0):
     """统一的请求方法（带重试）"""
     req_headers = headers.copy()
     if extra_headers:
@@ -117,14 +148,20 @@ def make_request(url, method="POST", data=None, extra_headers=None, max_retries=
     for attempt in range(1, max_retries + 1):
         try:
             if method == "GET":
-                response = requests.get(url, headers=req_headers, cookies=cookies, params=params, timeout=20)
+                response = api_session.get(url, headers=req_headers, cookies=cookies, params=params, timeout=(10, 60))
             else:
-                response = requests.post(url, headers=req_headers, cookies=cookies, params=params, json=data, timeout=20)
+                response = api_session.post(url, headers=req_headers, cookies=cookies, params=params, json=data, timeout=(10, 60))
 
             if response.status_code != 200:
-                raise Exception(f"请求失败: {response.status_code}, {response.text}")
+                raise QuarkUploadError(f"API HTTP {response.status_code}")
 
             result = response.json()
+            if not isinstance(result, dict):
+                raise QuarkUploadError("API returned an invalid response shape")
+            if result.get("code", 0) not in (0, "0"):
+                code = result.get("code")
+                safe_code = str(code) if str(code).lstrip("-").isdigit() else "unknown"
+                raise QuarkUploadError(f"API code {safe_code}")
             return result
         except (requests.RequestException, ValueError, Exception) as e:
             last_error = e
@@ -132,7 +169,8 @@ def make_request(url, method="POST", data=None, extra_headers=None, max_retries=
                 break
             time.sleep(retry_backoff * attempt)
 
-    raise Exception(f"请求失败(重试{max_retries}次): {last_error}")
+    detail = str(last_error) if isinstance(last_error, QuarkUploadError) else type(last_error).__name__
+    raise QuarkUploadError(f"API failed after {max_retries} attempts: {detail}")
 
 def up_pre(file_path, parent_id):
     """预上传，获取上传任务信息"""
@@ -175,7 +213,7 @@ def up_hash(md5_str, sha1_str, task_id):
 def up_part_auth(pre_data, mime_type, part_number):
     """获取分片上传授权"""
     url = "https://drive-pc.quark.cn/1/clouddrive/file/upload/auth"
-    time_str = datetime.utcnow().strftime('%a, %d %b %Y %H:%M:%S GMT')
+    time_str = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
     
     auth_meta = f"""PUT
 
@@ -226,7 +264,7 @@ def up_part(pre_data, mime_type, part_number, part_data, max_retries=3, retry_ba
         try:
             response = requests.put(oss_url, data=part_data, headers=oss_headers, params=params, timeout=60)
             if response.status_code != 200:
-                raise Exception(f"分片上传失败: {response.status_code}, {response.text}")
+                raise QuarkUploadError(f"OSS part HTTP {response.status_code}")
             etag = response.headers.get('ETag', '')
             return etag
         except (requests.RequestException, Exception) as e:
@@ -235,12 +273,13 @@ def up_part(pre_data, mime_type, part_number, part_data, max_retries=3, retry_ba
                 break
             time.sleep(retry_backoff * attempt)
 
-    raise Exception(f"分片上传失败(重试{max_retries}次): {last_error}")
+    detail = str(last_error) if isinstance(last_error, QuarkUploadError) else type(last_error).__name__
+    raise QuarkUploadError(f"OSS part failed after {max_retries} attempts: {detail}")
 
 def up_commit_auth(pre_data, content_md5, callback_base64):
     """获取提交授权"""
     url = "https://drive-pc.quark.cn/1/clouddrive/file/upload/auth"
-    time_str = datetime.utcnow().strftime('%a, %d %b %Y %H:%M:%S GMT')
+    time_str = datetime.now(timezone.utc).strftime('%a, %d %b %Y %H:%M:%S GMT')
     
     auth_meta = f"""POST
 {content_md5}
@@ -305,10 +344,10 @@ def up_commit(pre_data, etags):
     params = {"uploadId": pre_data['upload_id']}
     
     log_step("提交分片信息", f"共 {len(etags)} 个分片")
-    response = requests.post(oss_url, data=xml_body, headers=oss_headers, params=params)
+    response = requests.post(oss_url, data=xml_body, headers=oss_headers, params=params, timeout=60)
     
     if response.status_code != 200:
-        raise Exception(f"提交失败: {response.status_code}, {response.text}")
+        raise QuarkUploadError(f"OSS commit HTTP {response.status_code}")
     
     return True
 
@@ -362,7 +401,10 @@ def upload_file(file_path, parent_id):
     
     # 2. 预上传
     pre_result = up_pre(file_path, parent_id)
-    pre_data = pre_result['data']
+    pre_data = pre_result.get('data')
+    required = ('task_id', 'obj_key', 'upload_url', 'upload_id', 'bucket', 'auth_info')
+    if not isinstance(pre_data, dict) or any(key not in pre_data for key in required):
+        raise QuarkUploadError("Pre-upload response is missing required upload fields")
     
     task_id = pre_data['task_id']
     obj_key = pre_data['obj_key']
@@ -447,10 +489,9 @@ def main(upload_file_path):
         #else:
         #    raise Exception("未获取到最终分享链接")
             
-    except Exception as e:
-        log_step("上传失败", str(e))
-        import traceback
-        traceback.print_exc()
+    except Exception as error:
+        detail = str(error) if isinstance(error, QuarkUploadError) else type(error).__name__
+        log_step("上传失败", detail)
         sys.exit(1)
 
 if __name__ == "__main__":
@@ -460,5 +501,6 @@ if __name__ == "__main__":
     # 从环境变量加载配置
     load_config_from_env()
     
-    # 执行上传
+    if args.check:
+        sys.exit(0 if check_credentials() else 1)
     main(args.file_path)

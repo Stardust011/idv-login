@@ -1,4 +1,4 @@
-#ifndef AppName
+﻿#ifndef AppName
 #define AppName "IDV Login"
 #endif
 
@@ -45,29 +45,47 @@ Name: "chinesesimplified"; MessagesFile: "{#LangFile}"
 
 [Messages]
 ErrorReplacingExistingFile=尝试替换现有文件时出错，很可能是您更新前还未关闭旧版本工具。请关闭正在运行的旧版工具后点击重试。原始信息：
+SelectDirLabel3=安装程序会将 [name] 放入下列文件夹。工具文件以绿色版方式部署；缺少所需 WebView2 时，将联网安装微软共享运行库。
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加图标"
-Name: "desktopiconbackup"; Description: "创建备用模式(网吧版)快捷方式"; GroupDescription: "附加图标"
+Name: "desktopiconmgr"; Description: "创建用户界面快捷方式（启动器界面）"; GroupDescription: "附加图标"
+Name: "desktopicon"; Description: "创建传统界面快捷方式（黑色窗口；选择任一模式不会影响安装到计算机上的文件数量）"; GroupDescription: "附加图标"
 
 [Files]
 Source: "..\dist\python-embed\*"; DestDir: "{app}\python-embed"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\src\*"; DestDir: "{app}\src"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\assets\mpay.dll"; DestDir: "{app}\assets"; Flags: ignoreversion
+Source: "..\dist\assets\mpay_default_skin.zip"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\dist\点我启动工具.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\*"
+Type: files; Name: "{autodesktop}\IDV Login - 渠道服管理.lnk"
+Type: files; Name: "{autodesktop}\IDV Login - 新版界面.lnk"
+Type: files; Name: "{autodesktop}\IDV Login.lnk"
+Type: files; Name: "{autodesktop}\IDV Login-GUI.lnk"
+Type: files; Name: "{autodesktop}\IDV Login(传统模式).lnk"
 
 [Icons]
-Name: "{autodesktop}\IDV Login"; Filename: "{app}\点我启动工具.bat"; Tasks: desktopicon; IconFilename: "{app}\icon.ico"; AfterInstall: MarkShortcutRunAsAdmin(ExpandConstant('{autodesktop}\IDV Login.lnk'))
-Name: "{autodesktop}\IDV Login - 备用模式"; Filename: "{app}\点我启动工具.bat"; Parameters: "--mitm"; Tasks: desktopiconbackup; IconFilename: "{app}\icon.ico"; AfterInstall: MarkShortcutRunAsAdmin(ExpandConstant('{autodesktop}\IDV Login - 备用模式.lnk'))
+Name: "{autodesktop}\IDV Login(传统模式)"; Filename: "{app}\点我启动工具.bat"; Tasks: desktopicon; IconFilename: "{app}\icon.ico"; AfterInstall: MarkShortcutRunAsAdmin(ExpandConstant('{autodesktop}\IDV Login(传统模式).lnk'))
+Name: "{autodesktop}\IDV Login"; Filename: "{app}\点我启动工具.bat"; Parameters: "--open-ui"; Tasks: desktopiconmgr; IconFilename: "{app}\icon.ico"; AfterInstall: MarkShortcutRunAsAdmin(ExpandConstant('{autodesktop}\IDV Login.lnk'))
 
 [Run]
-Filename: "{app}\点我启动工具.bat"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
-Filename: "https://yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3"; Description: "查看教程"; Flags: postinstall shellexec runasoriginaluser
+Filename: "{app}\点我启动工具.bat"; Parameters: "--open-ui"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent; Check: CanLaunchApplication
+Filename: "https://www.yuque.com/keygen/kg2r5k/izpgpf4g3ecqsbf3"; Description: "查看教程"; Flags: postinstall shellexec runasoriginaluser
 
 [Code]
+
+var
+  RuntimePrepared: Boolean;
+  RuntimeRestartNeeded: Boolean;
+  RuntimeFailure: String;
+
+function CanLaunchApplication: Boolean;
+begin
+  Result := RuntimePrepared;
+end;
 
 function GetInstallerLogPath: string;
 begin
@@ -86,6 +104,64 @@ begin
     SaveStringToFile(LogPath, Line, True);
   except
   end;
+end;
+
+
+procedure PrepareWebView2;
+var
+  ScriptPath: String;
+  ExitCode: Integer;
+  Progress: TOutputProgressWizardPage;
+begin
+  RuntimePrepared := False;
+  RuntimeRestartNeeded := False;
+  ScriptPath := ExpandConstant('{app}\src\webview2_setup.pyc');
+  if not FileExists(ScriptPath) then
+    ScriptPath := ExpandConstant('{app}\src\webview2_setup.py');
+  Progress := CreateOutputProgressPage('准备运行环境', '正在准备 Microsoft Edge WebView2 Runtime');
+  Progress.SetText('已安装的运行库会直接使用；缺失时将自动下载并安装。', '请保持网络连接，每次安装最多等待 10 分钟。');
+  Progress.SetProgress(0, 0);
+  Progress.Show;
+  try
+    if Exec(ExpandConstant('{app}\python-embed\python.exe'),
+      '-B "' + ScriptPath + '"', ExpandConstant('{app}'), SW_HIDE,
+      ewWaitUntilTerminated, ExitCode) then
+    begin
+      RuntimePrepared := ExitCode = 0;
+      RuntimeRestartNeeded := ExitCode = 3010;
+      WriteInstallerLog(Format('Shared WebView2 preparation exit=%d', [ExitCode]));
+    end
+    else
+      WriteInstallerLog(Format('Shared WebView2 preparation could not start: %d', [ExitCode]));
+  finally
+    Progress.Hide;
+    Progress.Free;
+  end;
+  if not RuntimePrepared then
+  begin
+    if RuntimeRestartNeeded then
+      RuntimeFailure := '微软 WebView2 安装程序要求重启系统后才能使用运行库。'
+    else
+      RuntimeFailure := '工具文件已安装，但 WebView2 运行库尚未准备完成。请检查网络和安装权限后重试，或从微软官网安装运行库。';
+    RuntimeFailure := RuntimeFailure + #13#10 + '日志：' + GetInstallerLogPath;
+    SuppressibleMsgBox(RuntimeFailure, mbError, MB_OK, IDOK);
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  if RuntimePrepared then Result := 0 else Result := 1;
+end;
+
+function NeedRestart: Boolean;
+begin
+  Result := RuntimeRestartNeeded;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpFinished) and not RuntimePrepared then
+    WizardForm.FinishedLabel.Caption := RuntimeFailure;
 end;
 
 procedure CopyInstallerLogToAppDir;
@@ -156,7 +232,7 @@ begin
     WriteInstallerLog('WindowsVersionCheck=FAIL (min 10.0.17763)');
     Response := MsgBox(
       '当前系统版本过低，最低需要 Windows 10 1809 (10.0.17763) 或更高版本。' + #13#10 +
-      '点击“确定”将打开说明页面；点击“取消”将退出安装。',
+      '点击“确定”查看语雀常见问题第 31 题，点击“取消”退出安装。',
       mbError, MB_OKCANCEL);
     WriteInstallerLog(Format('WindowsVersionPromptResponse=%d', [Response]));
     if Response = IDCANCEL then
@@ -176,7 +252,7 @@ begin
     Response := MsgBox(
       '未检测到 VC14 运行库（Microsoft Visual C++ 2015-2022 Redistributable）。' + #13#10 +
       '不安装可能导致软件启动后闪退。' + #13#10 +
-      '点击“确定”将打开下载说明页面；点击“取消”继续安装。',
+      '点击“确定”查看语雀常见问题第 30 题，点击“取消”继续安装。',
       mbInformation, MB_OKCANCEL);
     WriteInstallerLog(Format('VCRedistPromptResponse=%d', [Response]));
     if Response = IDOK then
@@ -189,6 +265,9 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    // All [Files] entries, including embedded Python and the shared module,
+    // are available at ssPostInstall. No browser is used during file setup.
+    PrepareWebView2;
     WriteInstallerLog('CurStepChanged=ssPostInstall (copy log to {app})');
     CopyInstallerLogToAppDir;
   end;
