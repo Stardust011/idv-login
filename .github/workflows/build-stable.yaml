@@ -37,6 +37,8 @@ jobs:
           else
             echo 'prerelease=false' >> "$GITHUB_OUTPUT"
           fi
+      - name: Check fork privacy hardening
+        run: python3 tools/check_privacy_fork.py
 
   check-quark:
     needs: prepare

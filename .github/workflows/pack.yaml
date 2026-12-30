@@ -75,6 +75,8 @@ jobs:
 
       - name: Compile application Python files
         run: |
+          .\python-embed\python.exe tools/check_privacy_fork.py
+          if ($LASTEXITCODE -ne 0) { throw "Privacy fork check failed" }
           .\python-embed\python.exe -m compileall -b src
           if ($LASTEXITCODE -ne 0) { throw "Application compilation failed" }
         shell: pwsh
@@ -158,6 +160,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Check fork privacy hardening
+        run: python tools/check_privacy_fork.py
       - name: Build code with the published macOS runtimes (no uploads)
         env:
           VERSION: ${{ inputs.macos_version }}
